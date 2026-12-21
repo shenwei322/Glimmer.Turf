@@ -1372,6 +1372,17 @@ async fn transfer_single(
         .map_err(|error| JobError::Failed(format!("刷新失败：{error}")))?;
     drop(file);
 
+    let written = fs::metadata(&part)
+        .await
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if job.size > 0 && written != job.size {
+        let _ = fs::remove_file(&part).await;
+        return Err(JobError::Failed(format!(
+            "文件长度不一致（期望 {} 字节，实际 {written} 字节）",
+            job.size
+        )));
+    }
     let digest = format!("{:x}", hasher.finalize());
     if !job.sha1.is_empty() && digest != job.sha1 {
         let _ = fs::remove_file(&part).await;

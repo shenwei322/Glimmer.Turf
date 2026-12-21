@@ -1314,6 +1314,7 @@ interface CurseForgeFileRow {
   fileName: string;
   downloadUrl: string;
   size: number;
+  sha1: string;
   gameVersions: string[];
   loaders: string[];
   date: string;
@@ -1339,7 +1340,7 @@ export async function latestFile(
     return {
       url: row.downloadUrl,
       fileName: row.fileName,
-      sha1: "",
+      sha1: row.sha1 ?? "",
       size: row.size,
       versionNumber: row.name,
       gameVersions: row.gameVersions,
@@ -1502,7 +1503,7 @@ export async function projectVersions(project: ProjectHit): Promise<ProjectVersi
         {
           url: row.downloadUrl,
           fileName: row.fileName,
-          sha1: "",
+          sha1: row.sha1 ?? "",
           size: row.size,
           primary: true,
         },

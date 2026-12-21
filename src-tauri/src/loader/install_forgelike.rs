@@ -402,6 +402,7 @@ pub(crate) async fn install_unpacked(
 
     let (url, full) = installer_source(loader, game_version, loader_version);
     let bytes = super::fetch_binary(http, &url).await?;
+    verify_installer_checksum(http, &url, &bytes).await?;
     let staging = game_dir.join("turf-installer");
     fs::create_dir_all(&staging)
         .map_err(|error| format!("创建目录失败（{}）：{error}", staging.display()))?;
@@ -433,6 +434,34 @@ pub(crate) async fn install_unpacked(
             rollback.run();
             Err(error)
         }
+    }
+}
+
+fn parse_sha1_checksum(text: &str) -> Result<String, String> {
+    let value = text.split_whitespace().next().unwrap_or_default();
+    if value.len() != 40 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("安装器 SHA1 文件格式无效".to_owned());
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// 官方 Maven 同时发布 `.sha1`；在解包或执行任何 processor 之前校验安装器完整性。
+async fn verify_installer_checksum(
+    http: &reqwest::Client,
+    url: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let text = super::fetch_text(http, &format!("{url}.sha1"))
+        .await
+        .map_err(|error| format!("获取安装器 SHA1 失败：{error}"))?;
+    let expected = parse_sha1_checksum(&text)?;
+    let actual = format!("{:x}", Sha1::digest(bytes));
+    if actual.eq_ignore_ascii_case(&expected) {
+        Ok(())
+    } else {
+        Err(format!(
+            "安装器 SHA1 校验不一致（期望 {expected}，实际 {actual}）"
+        ))
     }
 }
 
@@ -1082,5 +1111,17 @@ mod tests {
         let no_client = json!({ "data": {} });
         assert!(verify_patched_jar(&no_client, &libraries).is_err());
         fs::remove_dir_all(libraries.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn installer_checksum_parser_requires_sha1_hex() {
+        let digest = "A".repeat(40);
+        assert_eq!(
+            parse_sha1_checksum(&format!("{digest}  forge-installer.jar\n")).unwrap(),
+            "a".repeat(40)
+        );
+        assert!(parse_sha1_checksum("").is_err());
+        assert!(parse_sha1_checksum(&"a".repeat(39)).is_err());
+        assert!(parse_sha1_checksum(&"g".repeat(40)).is_err());
     }
 }

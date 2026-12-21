@@ -266,6 +266,7 @@ pub struct CurseForgeFile {
     pub file_name: String,
     pub download_url: String,
     pub size: u64,
+    pub sha1: String,
     pub game_versions: Vec<String>,
     pub loaders: Vec<String>,
     pub date: String,
@@ -297,6 +298,8 @@ struct FileEntry {
     game_versions: Vec<String>,
     #[serde(rename = "fileDate", default)]
     file_date: String,
+    #[serde(default)]
+    hashes: Vec<CfHash>,
 }
 
 /// 整合包 manifest 只给 projectID/fileID，下载地址要逐个换出来。
@@ -321,12 +324,16 @@ pub struct CfHash {
 
 impl CfFile {
     pub fn sha1(&self) -> String {
-        self.hashes
-            .iter()
-            .find(|hash| hash.algo == 1)
-            .map(|hash| hash.value.clone())
-            .unwrap_or_default()
+        sha1_of(&self.hashes)
     }
+}
+
+fn sha1_of(hashes: &[CfHash]) -> String {
+    hashes
+        .iter()
+        .find(|hash| hash.algo == 1)
+        .map(|hash| hash.value.clone())
+        .unwrap_or_default()
 }
 
 pub async fn file_by_id(
@@ -580,6 +587,7 @@ pub async fn files(
             file_name: entry.file_name,
             download_url,
             size: entry.file_length,
+            sha1: sha1_of(&entry.hashes),
             game_versions: games,
             loaders,
             date: entry.file_date,
@@ -618,5 +626,23 @@ mod tests {
         assert_eq!(loader_type(Some("fabric")), Some(4));
         assert_eq!(loader_type(Some("neoforge")), Some(6));
         assert_eq!(loader_type(Some("")), None);
+    }
+
+    #[test]
+    fn file_entry_keeps_sha1_hash() {
+        let entry: FileEntry = serde_json::from_value(serde_json::json!({
+            "id": 42,
+            "fileName": "example.jar",
+            "fileLength": 123,
+            "hashes": [
+                { "value": "md5-value", "algo": 2 },
+                { "value": "0123456789abcdef0123456789abcdef01234567", "algo": 1 }
+            ]
+        }))
+        .expect("deserialize file entry");
+        assert_eq!(
+            sha1_of(&entry.hashes),
+            "0123456789abcdef0123456789abcdef01234567"
+        );
     }
 }

@@ -602,6 +602,13 @@ async fn span_once(shared: Arc<Shared>, span: Arc<Span>) -> Result<(), JobError>
                 .unwrap_or_else(|e| e.into_inner())
                 .mark(at, len);
         }
+        let after = span.pos.load(Ordering::Relaxed);
+        if after <= start {
+            return Err(JobError::Failed(format!(
+                "分段下载未推进：bytes={start}-{}",
+                limit - 1
+            )));
+        }
     }
 
     file.flush()
@@ -621,6 +628,9 @@ fn plan_spans(missing: &[(u64, u64)], target: u64, cap: usize) -> Vec<(u64, u64)
         return Vec::new();
     }
     let target = target.max(BLOCK).max(total.div_ceil(cap.max(1) as u64));
+    // 每个请求的起止必须落在块边界上；否则 span 末尾的半块永远凑不齐 BLOCK，
+    // 下一轮会从同一 pos 重新请求，形成无限重试且进度卡在 100%。
+    let target = target.div_ceil(BLOCK) * BLOCK;
     let mut spans = Vec::new();
     for &(start, end) in missing {
         let mut pos = start;
@@ -676,6 +686,31 @@ mod tests {
     #[test]
     fn plan_returns_empty_without_missing_blocks() {
         assert!(plan_spans(&[], 4 * BLOCK, 8).is_empty());
+    }
+
+    #[test]
+    fn plan_aligns_unaligned_target_to_block_boundaries() {
+        // 100 MiB 分成 8 段时理论目标 12.5 MiB，旧实现会产生半块结尾并死循环。
+        let total = 100 * BLOCK;
+        let spans = plan_spans(&[(0, total)], 8 * BLOCK, 8);
+        assert_eq!(spans.len(), 8);
+        assert_eq!(spans[0], (0, 13 * BLOCK));
+        let mut next = 0;
+        for (start, end) in &spans {
+            assert_eq!(*start, next);
+            assert_eq!(start % BLOCK, 0);
+            assert_eq!(end % BLOCK, 0);
+            assert!(end > start);
+            next = *end;
+        }
+        assert_eq!(next, total);
+
+        let odd_total = 100 * BLOCK + 12_345;
+        let spans = plan_spans(&[(0, odd_total)], 8 * BLOCK, 8);
+        assert_eq!(spans.last().unwrap().1, odd_total);
+        for (start, _) in &spans {
+            assert_eq!(start % BLOCK, 0);
+        }
     }
 
     #[test]

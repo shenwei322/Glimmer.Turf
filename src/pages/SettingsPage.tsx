@@ -923,6 +923,22 @@ export function SettingsPage({ onToast, onBack, onNavigate }: SettingsPageProps)
 
               <div className="setting-row">
                 <div className="setting-label">
+                  <strong>匿名启动统计</strong>
+                  <span>
+                    开启后每次成功启动向自建更新服务发送一次无载荷计数请求，不包含账户、实例、文件或日志内容；默认关闭
+                  </span>
+                </div>
+                <div className="setting-control">
+                  <Toggle
+                    checked={settings?.telemetry ?? false}
+                    onChange={(next) => void persist({ telemetry: next })}
+                    label="匿名启动统计"
+                  />
+                </div>
+              </div>
+
+              <div className="setting-row">
+                <div className="setting-label">
                   <strong>游戏日志</strong>
                   <span>启动输出写入实例目录下的 logs 文件夹</span>
                 </div>

@@ -3,8 +3,11 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Serialize;
@@ -32,12 +35,116 @@ pub struct LogLine {
     pub stream: String,
 }
 
-pub struct GameHandle {
-    child: Child,
-    status: GameStatus,
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GameExit {
+    pub version_id: String,
+    pub pid: u32,
+    pub started_at: u64,
+    pub exited_at: u64,
+    pub exit_code: Option<i32>,
+    pub stopped: bool,
+    pub abnormal: bool,
+    pub error: String,
+    pub analysis: Option<crate::analysis::LogAnalysis>,
+    pub log_tail: Vec<String>,
 }
 
-pub type GameState = Arc<Mutex<Vec<GameHandle>>>;
+struct GameControl {
+    finished: Option<GameExit>,
+    announce: bool,
+}
+
+pub struct GameHandle {
+    child: Mutex<Child>,
+    status: GameStatus,
+    control: Mutex<GameControl>,
+    wake: Condvar,
+    stop_requested: AtomicBool,
+}
+
+impl GameHandle {
+    fn new(child: Child, status: GameStatus) -> Self {
+        Self {
+            child: Mutex::new(child),
+            status,
+            control: Mutex::new(GameControl {
+                finished: None,
+                announce: false,
+            }),
+            wake: Condvar::new(),
+            stop_requested: AtomicBool::new(false),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .finished
+            .is_some()
+    }
+
+    fn wait_finished_timeout(&self, timeout: Duration) -> Option<GameExit> {
+        let deadline = Instant::now() + timeout;
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(exit) = control.finished.clone() {
+                return Some(exit);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(control, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|error| error.into_inner());
+            control = guard;
+        }
+    }
+
+    fn announce_after_grace(&self) -> Result<(), GameExit> {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(exit) = control.finished.clone() {
+                return Err(exit);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                control.announce = true;
+                return Ok(());
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(control, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|error| error.into_inner());
+            control = guard;
+        }
+    }
+
+    fn complete(&self, exit: &GameExit) -> bool {
+        let mut control = self
+            .control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if control.finished.is_none() {
+            control.finished = Some(exit.clone());
+        }
+        let announce = control.announce;
+        self.wake.notify_all();
+        announce
+    }
+}
+
+pub type GameState = Arc<Mutex<Vec<Arc<GameHandle>>>>;
 
 pub fn launch(
     app: &tauri::AppHandle,
@@ -72,6 +179,8 @@ pub fn launch(
     let version = version_id.to_owned();
     let level = patch.settings.log_level.clone();
     let verbose_stderr = patch.settings.error_report;
+    let (log_done_tx, log_done_rx) = mpsc::channel::<()>();
+    let mut reader_count = 0;
 
     if let Some(stream) = child.stdout.take() {
         spawn_log_reader(
@@ -83,33 +192,70 @@ pub fn launch(
             log_path.clone(),
             level.clone(),
             verbose_stderr,
+            log_done_tx.clone(),
         );
+        reader_count += 1;
     }
     if let Some(stream) = child.stderr.take() {
         spawn_log_reader(
             app.clone(),
-            version,
+            version.clone(),
             pid,
             stream,
             "stderr",
             log_path,
             level,
             verbose_stderr,
+            log_done_tx.clone(),
         );
+        reader_count += 1;
     }
+    drop(log_done_tx);
 
     let status = GameStatus {
         version_id: version_id.to_owned(),
         pid,
         started_at: now_ms(),
     };
+    let handle = Arc::new(GameHandle::new(child, status.clone()));
     game.lock()
         .unwrap_or_else(|error| error.into_inner())
-        .push(GameHandle {
-            child,
-            status: status.clone(),
-        });
+        .push(handle.clone());
 
+    let monitor_app = app.clone();
+    let monitor_game = game.clone();
+    let monitor_handle = handle.clone();
+    let monitor_version = version_id.to_owned();
+    let monitor_game_dir = patch.game_dir.clone();
+    let monitor = std::thread::Builder::new()
+        .name(format!("game-monitor-{pid}"))
+        .spawn(move || {
+            monitor_process(
+                monitor_app,
+                monitor_game,
+                monitor_handle,
+                monitor_version,
+                monitor_game_dir,
+                log_done_rx,
+                reader_count,
+            );
+        });
+    if let Err(error) = monitor {
+        game.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|item| !Arc::ptr_eq(item, &handle));
+        let mut child = handle
+            .child
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("创建进程监视线程失败：{error}"));
+    }
+
+    if let Err(exit) = handle.announce_after_grace() {
+        return Err(startup_failure_message(&exit));
+    }
     reporter.finish();
     Ok(status)
 }
@@ -132,25 +278,134 @@ fn spawn(runtime: &str, args: &[String], game_root: &Path) -> Result<Child, Stri
         .map_err(|error| format!("创建进程失败：{error}"))
 }
 pub fn stop(game: &GameState, pid: u32) -> Result<(), String> {
-    let mut guard = game.lock().unwrap_or_else(|error| error.into_inner());
-    let Some(index) = guard.iter().position(|handle| handle.status.pid == pid) else {
+    let handle = {
+        let guard = game.lock().unwrap_or_else(|error| error.into_inner());
+        guard
+            .iter()
+            .find(|handle| handle.status.pid == pid)
+            .cloned()
+    };
+    let Some(handle) = handle else {
         return Err("没有正在运行的游戏".to_owned());
     };
-
-    let mut handle = guard.remove(index);
-    match handle.child.kill() {
-        Ok(()) => {
-            let _ = handle.child.wait();
-            Ok(())
-        }
-        Err(error) => Err(format!("结束进程失败：{error}")),
+    if handle.is_finished() {
+        return Err("游戏进程已经结束".to_owned());
+    }
+    handle.stop_requested.store(true, Ordering::SeqCst);
+    let killed = {
+        let mut child = handle
+            .child
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        child.kill()
+    };
+    if let Err(error) = killed {
+        handle.stop_requested.store(false, Ordering::SeqCst);
+        return Err(format!("结束进程失败：{error}"));
+    }
+    if handle
+        .wait_finished_timeout(Duration::from_secs(5))
+        .is_some()
+    {
+        Ok(())
+    } else {
+        Err("结束请求已发送，但进程尚未退出".to_owned())
     }
 }
 
 pub fn status(game: &GameState) -> Vec<GameStatus> {
-    let mut guard = game.lock().unwrap_or_else(|error| error.into_inner());
-    guard.retain_mut(|handle| matches!(handle.child.try_wait(), Ok(None)));
-    guard.iter().map(|handle| handle.status.clone()).collect()
+    game.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .filter(|handle| !handle.is_finished())
+        .map(|handle| handle.status.clone())
+        .collect()
+}
+
+fn exit_is_abnormal(exit_code: Option<i32>, stopped: bool, monitor_error: &str) -> bool {
+    !stopped && (exit_code != Some(0) || !monitor_error.is_empty())
+}
+
+fn startup_failure_message(exit: &GameExit) -> String {
+    let reason = if !exit.error.is_empty() {
+        exit.error.clone()
+    } else {
+        match exit.exit_code {
+            Some(code) => format!("退出码 {code}"),
+            None => "退出码未知".to_owned(),
+        }
+    };
+    let mut message = format!("游戏进程在启动阶段退出（{reason}）");
+    if let Some(analysis) = &exit.analysis {
+        for issue in analysis.issues.iter().take(3) {
+            message.push_str(&format!("；{}：{}", issue.title, issue.suggestion));
+        }
+    }
+    message
+}
+
+fn wait_log_readers(done: mpsc::Receiver<()>, count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for _ in 0..count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || done.recv_timeout(remaining).is_err() {
+            break;
+        }
+    }
+}
+
+fn monitor_process(
+    app: tauri::AppHandle,
+    game: GameState,
+    handle: Arc<GameHandle>,
+    version_id: String,
+    game_dir: PathBuf,
+    log_done: mpsc::Receiver<()>,
+    reader_count: usize,
+) {
+    let (exit_code, monitor_error) = loop {
+        let status = {
+            let mut child = handle
+                .child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            child.try_wait()
+        };
+        match status {
+            Ok(Some(status)) => break (status.code(), String::new()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(error) => break (None, format!("读取进程退出状态失败：{error}")),
+        }
+    };
+
+    wait_log_readers(log_done, reader_count);
+    let stopped = handle.stop_requested.load(Ordering::SeqCst);
+    let abnormal = exit_is_abnormal(exit_code, stopped, &monitor_error);
+    let analysis = if abnormal {
+        crate::analysis::analyze(&game_dir, &version_id).ok()
+    } else {
+        None
+    };
+    let log_tail = read_log_tail(&log_path(&game_dir, &version_id), 120).unwrap_or_default();
+    let exit = GameExit {
+        version_id,
+        pid: handle.status.pid,
+        started_at: handle.status.started_at,
+        exited_at: now_ms(),
+        exit_code,
+        stopped,
+        abnormal,
+        error: monitor_error,
+        analysis,
+        log_tail,
+    };
+    let announce = handle.complete(&exit);
+    game.lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .retain(|item| !Arc::ptr_eq(item, &handle));
+    if announce {
+        let _ = app.emit("game://exited", &exit);
+    }
 }
 
 fn game_log(game_dir: &Path) -> Result<PathBuf, String> {
@@ -172,6 +427,23 @@ pub fn log_path(game_dir: &Path, version_id: &str) -> PathBuf {
         .unwrap_or_else(|| game_dir.to_path_buf())
         .join("logs")
         .join("turf-launcher.log")
+}
+
+/// 只取最后一次启动之后的日志尾部；游戏输出可能含非 UTF-8 字节，按有损解码处理。
+pub fn read_log_tail(path: &Path, limit: usize) -> Result<Vec<String>, String> {
+    let bytes = fs::read(path).map_err(|error| format!("读取启动日志失败：{error}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let begin = lines
+        .iter()
+        .rposition(|line| line.starts_with("===== 启动"))
+        .unwrap_or(0);
+    let session = &lines[begin..];
+    let start = session.len().saturating_sub(limit.clamp(1, 2000));
+    Ok(session[start..]
+        .iter()
+        .map(|line| (*line).to_owned())
+        .collect())
 }
 
 /// options.txt 是 Minecraft 的客户端设置；首次进入时补上语言与引导标记。
@@ -239,6 +511,7 @@ fn spawn_log_reader(
     path: PathBuf,
     level: String,
     verbose_stderr: bool,
+    done: mpsc::Sender<()>,
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
@@ -276,6 +549,7 @@ fn spawn_log_reader(
                 Err(_) => break,
             }
         }
+        let _ = done.send(());
     });
 }
 
@@ -363,5 +637,86 @@ mod tests {
                 .join("logs")
                 .join("turf-launcher.log")
         );
+    }
+
+    #[test]
+    fn exit_classification_distinguishes_normal_stopped_and_crash() {
+        assert!(!exit_is_abnormal(Some(0), false, ""));
+        assert!(exit_is_abnormal(Some(1), false, ""));
+        assert!(exit_is_abnormal(None, false, ""));
+        assert!(exit_is_abnormal(Some(0), false, "读取退出状态失败"));
+        assert!(!exit_is_abnormal(Some(1), true, ""));
+        assert!(!exit_is_abnormal(None, true, "读取退出状态失败"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn completed_process_before_grace_is_returned_without_announcement() {
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd");
+        let handle = GameHandle::new(
+            child,
+            GameStatus {
+                version_id: "test".to_owned(),
+                pid: 1,
+                started_at: 1,
+            },
+        );
+        let exit_code = {
+            let mut child = handle.child.lock().expect("child lock");
+            child.wait().expect("wait child").code()
+        };
+        let exit = GameExit {
+            version_id: "test".to_owned(),
+            pid: 1,
+            started_at: 1,
+            exited_at: 2,
+            exit_code,
+            stopped: false,
+            abnormal: exit_is_abnormal(exit_code, false, ""),
+            error: String::new(),
+            analysis: None,
+            log_tail: Vec::new(),
+        };
+        assert!(!handle.complete(&exit), "启动宽限期内退出不应广播事件");
+        assert!(handle.is_finished());
+        let returned = handle
+            .announce_after_grace()
+            .expect_err("早退应返回给启动命令");
+        assert_eq!(returned.exit_code, Some(0));
+    }
+
+    #[test]
+    fn startup_failure_message_contains_code_and_top_issue() {
+        let exit = GameExit {
+            version_id: "1.20.1".to_owned(),
+            pid: 42,
+            started_at: 1,
+            exited_at: 2,
+            exit_code: Some(1),
+            stopped: false,
+            abnormal: true,
+            error: String::new(),
+            analysis: Some(crate::analysis::LogAnalysis {
+                source: "turf-launcher.log".to_owned(),
+                scanned: 3,
+                issues: vec![crate::analysis::LogIssue {
+                    severity: "error".to_owned(),
+                    title: "内存不足".to_owned(),
+                    detail: "java.lang.OutOfMemoryError".to_owned(),
+                    suggestion: "调高内存上限".to_owned(),
+                    line: 2,
+                }],
+            }),
+            log_tail: Vec::new(),
+        };
+        let message = startup_failure_message(&exit);
+        assert!(message.contains("退出码 1"), "{message}");
+        assert!(message.contains("内存不足"), "{message}");
+        assert!(message.contains("调高内存上限"), "{message}");
     }
 }

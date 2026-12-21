@@ -5,12 +5,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "windows")]
+use std::fmt::Write as _;
+
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 
 const CLIENT_ID: &str = "00000000402b5328";
 const LOGIN_BASE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
+const SECRET_PREFIX: &str = "dpapi:v1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,11 +117,213 @@ fn file() -> PathBuf {
     crate::settings::config_dir().join("accounts.json")
 }
 
+#[cfg(target_os = "windows")]
+mod dpapi {
+    use std::{ffi::c_void, ptr};
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    fn take_output(output: DataBlob) -> Vec<u8> {
+        let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec()
+        };
+        if !output.pb_data.is_null() {
+            unsafe {
+                LocalFree(output.pb_data as *mut c_void);
+            }
+        }
+        bytes
+    }
+
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        let input = DataBlob {
+            cb_data: data.len() as u32,
+            pb_data: data.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DPAPI 加密失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(take_output(output))
+    }
+
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+        let input = DataBlob {
+            cb_data: data.len() as u32,
+            pb_data: data.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "DPAPI 解密失败：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(take_output(output))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+#[cfg(target_os = "windows")]
+fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("加密令牌长度无效".to_owned());
+    }
+    let bytes = text.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let part = std::str::from_utf8(pair).map_err(|_| "加密令牌编码无效".to_owned())?;
+        output.push(u8::from_str_radix(part, 16).map_err(|_| "加密令牌编码无效".to_owned())?);
+    }
+    Ok(output)
+}
+
+#[cfg(target_os = "windows")]
+fn protect_secret(value: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Ok(String::new());
+    }
+    let encrypted = dpapi::protect(value.as_bytes())?;
+    Ok(format!("{SECRET_PREFIX}{}", hex_encode(&encrypted)))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn protect_secret(value: &str) -> Result<String, String> {
+    Ok(value.to_owned())
+}
+
+#[cfg(target_os = "windows")]
+fn unprotect_secret(value: &str) -> Result<String, String> {
+    let Some(encoded) = value.strip_prefix(SECRET_PREFIX) else {
+        return Ok(value.to_owned());
+    };
+    let encrypted = hex_decode(encoded)?;
+    let plain = dpapi::unprotect(&encrypted)?;
+    String::from_utf8(plain).map_err(|_| "账户令牌解密后不是有效文本".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn unprotect_secret(value: &str) -> Result<String, String> {
+    Ok(value.to_owned())
+}
+
+fn encode_store(store: &AccountStore) -> Result<String, String> {
+    let mut disk = store.clone();
+    for account in &mut disk.accounts {
+        account.access_token = protect_secret(&account.access_token)?;
+        account.refresh_token = protect_secret(&account.refresh_token)?;
+    }
+    serde_json::to_string_pretty(&disk).map_err(|error| format!("账户序列化失败：{error}"))
+}
+
+fn decode_secret(field: &mut String) -> Result<bool, String> {
+    if field.is_empty() {
+        return Ok(false);
+    }
+    if field.starts_with(SECRET_PREFIX) {
+        *field = unprotect_secret(field)?;
+        Ok(false)
+    } else {
+        Ok(true)
+    }
+}
+
+fn decode_store(text: &str) -> Result<(AccountStore, bool), String> {
+    let mut store: AccountStore =
+        serde_json::from_str(text).map_err(|error| format!("账户文件解析失败：{error}"))?;
+    let mut legacy_plaintext = false;
+    for account in &mut store.accounts {
+        legacy_plaintext |= decode_secret(&mut account.access_token)?;
+        legacy_plaintext |= decode_secret(&mut account.refresh_token)?;
+    }
+    Ok((store, legacy_plaintext))
+}
+
 pub fn load() -> AccountStore {
-    let mut store = fs::read_to_string(file())
-        .ok()
-        .and_then(|text| serde_json::from_str::<AccountStore>(&text).ok())
-        .unwrap_or_default();
+    let Ok(text) = fs::read_to_string(file()) else {
+        return AccountStore::default();
+    };
+    let (mut store, legacy_plaintext) = match decode_store(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[account] {error}");
+            return AccountStore::default();
+        }
+    };
     store.accounts.retain(|account| !account.info.id.is_empty());
     if store.accounts.is_empty() {
         return AccountStore::default();
@@ -129,14 +335,18 @@ pub fn load() -> AccountStore {
     {
         store.active_id = store.accounts[0].info.id.clone();
     }
+    if legacy_plaintext {
+        if let Err(error) = save(&store) {
+            eprintln!("[account] 旧账户令牌加密迁移失败：{error}");
+        }
+    }
     store
 }
 
 pub fn save(store: &AccountStore) -> Result<(), String> {
     fs::create_dir_all(crate::settings::config_dir())
         .map_err(|error| format!("无法创建账户目录：{error}"))?;
-    let text =
-        serde_json::to_string_pretty(store).map_err(|error| format!("账户序列化失败：{error}"))?;
+    let text = encode_store(store)?;
     fs::write(file(), text).map_err(|error| format!("账户写入失败：{error}"))
 }
 
@@ -708,6 +918,26 @@ fn merge_refreshed_tokens(
     true
 }
 
+fn rotated_refresh_token(current: &str, returned: Option<&str>) -> String {
+    returned
+        .filter(|value| !value.is_empty())
+        .unwrap_or(current)
+        .to_owned()
+}
+
+/// OAuth 刷新成功后立即保存轮换后的 refresh token；后续 Xbox/Minecraft 步骤失败也不能丢。
+fn merge_refresh_token(store: &mut AccountStore, target_id: &str, refresh_token: &str) -> bool {
+    let Some(record) = store
+        .accounts
+        .iter_mut()
+        .find(|account| account.info.id == target_id)
+    else {
+        return false;
+    };
+    record.refresh_token = refresh_token.to_owned();
+    true
+}
+
 /// 启动前解析当前活动账户：需要刷新时只在网络阶段使用快照，返回后重新加锁合并到最新账户表。
 pub async fn ensure_active_live(
     http: &reqwest::Client,
@@ -735,9 +965,16 @@ pub async fn ensure_active_live(
             ],
         )
         .await?;
-        let refreshed = microsoft_account(http, token.clone()).await?;
+        let next_refresh = rotated_refresh_token(&refresh_token, token.refresh_token.as_deref());
+        if next_refresh != refresh_token {
+            let mut store = accounts.lock().unwrap_or_else(|error| error.into_inner());
+            if merge_refresh_token(&mut store, &target_id, &next_refresh) {
+                save(&store)?;
+            }
+        }
+        let refreshed = microsoft_account(http, token).await?;
         let next_refresh = if refreshed.refresh_token.is_empty() {
-            refresh_token
+            next_refresh
         } else {
             refreshed.refresh_token
         };
@@ -948,5 +1185,66 @@ mod tests {
             .accounts
             .iter()
             .any(|item| item.info.id == "authlib:player"));
+    }
+
+    #[test]
+    fn refresh_token_rotation_prefers_new_value_and_keeps_other_fields() {
+        assert_eq!(rotated_refresh_token("old", Some("new")), "new".to_owned());
+        assert_eq!(rotated_refresh_token("old", None), "old".to_owned());
+        assert_eq!(rotated_refresh_token("old", Some("")), "old".to_owned());
+
+        let mut store = authlib_store("access-old");
+        store.accounts[0].info.account_type = "微软账户".to_owned();
+        store.accounts[0].info.expires_at = 123;
+        store.accounts[0].refresh_token = "refresh-old".to_owned();
+        assert!(merge_refresh_token(
+            &mut store,
+            "authlib:player",
+            "refresh-new"
+        ));
+        assert_eq!(store.accounts[0].refresh_token, "refresh-new");
+        assert_eq!(store.accounts[0].access_token, "access-old");
+        assert_eq!(store.accounts[0].info.expires_at, 123);
+        assert!(!merge_refresh_token(&mut store, "missing", "ignored"));
+    }
+
+    #[test]
+    fn account_store_encrypts_tokens_at_rest_and_roundtrips() {
+        let mut store = authlib_store("access-secret");
+        store.accounts[0].refresh_token = "refresh-secret".to_owned();
+        let text = encode_store(&store).expect("encode store");
+        #[cfg(target_os = "windows")]
+        {
+            assert!(text.contains(SECRET_PREFIX));
+            assert!(!text.contains("access-secret"));
+            assert!(!text.contains("refresh-secret"));
+        }
+        let (decoded, legacy) = decode_store(&text).expect("decode store");
+        assert!(!legacy);
+        assert_eq!(decoded.accounts[0].access_token, "access-secret");
+        assert_eq!(decoded.accounts[0].refresh_token, "refresh-secret");
+    }
+
+    #[test]
+    fn legacy_plaintext_account_store_is_detected_and_decodable() {
+        let store = authlib_store("legacy-access");
+        let text = serde_json::to_string_pretty(&store).expect("serialize legacy");
+        let (decoded, legacy) = decode_store(&text).expect("decode legacy");
+        assert!(legacy);
+        assert_eq!(decoded.accounts[0].access_token, "legacy-access");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn dpapi_roundtrip_uses_randomized_ciphertext() {
+        let first = protect_secret("secret-value").expect("protect");
+        let second = protect_secret("secret-value").expect("protect again");
+        assert!(first.starts_with(SECRET_PREFIX));
+        assert_ne!(first, second);
+        assert!(!first.contains("secret-value"));
+        assert_eq!(
+            unprotect_secret(&first).expect("unprotect"),
+            "secret-value".to_owned()
+        );
     }
 }

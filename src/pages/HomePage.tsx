@@ -77,6 +77,10 @@ export function HomePage({
   const [entries, setEntries] = useState<Entry[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
+  const [effectiveMemory, setEffectiveMemory] = useState<{
+    id: string;
+    memoryMb: number;
+  } | null>(null);
   const [selected, setSelected] = useState("");
   const [accountOpen, setAccountOpen] = useState(false);
   const [launching, setLaunching] = useState(false);
@@ -108,6 +112,7 @@ export function HomePage({
 
   const current = entries.find((entry) => keyOf(entry.id, entry.loader) === selected) ?? entries[0];
   const activeAccount = accounts.find((account) => account.id === activeAccountId) ?? accounts[0] ?? null;
+  const currentId = current?.id ?? "";
 
   // 点击卡片外部时收起账户菜单。
   useEffect(() => {
@@ -162,6 +167,20 @@ export function HomePage({
       alive = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!isDesktop() || !currentId) return;
+    let alive = true;
+    downloadApi
+      .effectiveSettings(currentId)
+      .then((value) => {
+        if (alive) setEffectiveMemory({ id: currentId, memoryMb: value.memoryMb });
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [currentId, settings?.memoryAuto, settings?.memoryMb]);
 
   useEffect(() => {
     if (!isDesktop()) return;
@@ -356,9 +375,9 @@ export function HomePage({
       setStatus("正在启动游戏");
       setLaunchStep(4);
 
-      const launched = await downloadApi.startGame(current.id);
       launchCommittedRef.current = true;
       setLaunchCommitted(true);
+      const launched = await downloadApi.startGame(current.id);
       setProgress(100);
       setStage({ versionId: current.id, stage: "ready", label: "游戏已启动", progress: 100, error: "" });
       setLaunchStep(8);
@@ -571,7 +590,12 @@ export function HomePage({
             </div>
           ) : (
             <>
-              <span>{settings?.memoryMb ?? 4096} MB 内存</span>
+              <span>
+                {effectiveMemory?.id === currentId
+                  ? effectiveMemory.memoryMb
+                  : (settings?.memoryMb ?? 4096)}{" "}
+                MB 内存
+              </span>
               <span>{javaLabel}</span>
             </>
           )}

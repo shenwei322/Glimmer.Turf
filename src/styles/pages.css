@@ -111,6 +111,33 @@
   word-break: break-word;
 }
 
+.launch-error-issues {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.launch-error-issue {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.launch-error-issue strong {
+  color: var(--text);
+}
+
+.launch-error-issue span {
+  color: var(--muted);
+}
+
 .launch-error-log {
   max-height: 280px;
   padding: 12px 14px;

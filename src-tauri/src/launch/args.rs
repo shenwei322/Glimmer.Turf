@@ -489,6 +489,32 @@ mod tests {
     }
 
     #[test]
+    fn build_uses_runtime_auto_memory_as_xmx() {
+        let json = serde_json::json!({
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": { "jvm": [], "game": [] }
+        });
+        let memory = crate::system::MemoryInfo {
+            total_mb: 32768,
+            available_mb: 16384,
+        };
+        let settings = Settings::default().runtime_with(&Default::default(), &memory);
+        let account = LaunchAccount {
+            username: "Player".to_owned(),
+            uuid: "0".repeat(32),
+            access_token: String::new(),
+            account_type: "离线账户".to_owned(),
+            server: String::new(),
+        };
+        let mut patch = fixture(json, "1.20.1", "1.20.1", false);
+        patch.settings = settings;
+
+        let args = build(&patch, &patch.settings, &account).expect("args");
+        assert!(args.iter().any(|arg| arg == "-Xmx8192m"));
+        assert!(!args.iter().any(|arg| arg == "-Xmx4096m"));
+    }
+
+    #[test]
     fn authlib_param_requires_jar_and_builds_javaagent() {
         assert!(authlib_param(Path::new("Z:/missing/authlib-injector.jar"), "https://x").is_err());
 

@@ -147,6 +147,19 @@ export interface GameStatus {
   startedAt: number;
 }
 
+export interface GameExit {
+  versionId: string;
+  pid: number;
+  startedAt: number;
+  exitedAt: number;
+  exitCode: number | null;
+  stopped: boolean;
+  abnormal: boolean;
+  error: string;
+  analysis: LogAnalysis | null;
+  logTail: string[];
+}
+
 /// 运行中游戏进程的实时指标；`cpuPercent` 需要两次采样，首次为 null。
 export interface GameProcessStats {
   pid: number;
@@ -329,6 +342,9 @@ export const downloadApi = {
   },
   getSettings() {
     return invoke<LauncherSettings>("get_settings");
+  },
+  runtimeMemoryMb() {
+    return invoke<number>("runtime_memory_mb");
   },
   launcherLayout() {
     return invoke<LauncherLayout>("launcher_layout");
@@ -633,6 +649,12 @@ export function watchGameStage(handler: (payload: GameStage) => void): Promise<U
 
 export function watchGameLog(handler: (payload: GameLogLine) => void): Promise<UnlistenFn> {
   return listen<GameLogLine>(GAME_LOG_EVENT, (event) => handler(event.payload));
+}
+
+export const GAME_EXIT_EVENT = "game://exited";
+
+export function watchGameExit(handler: (payload: GameExit) => void): Promise<UnlistenFn> {
+  return listen<GameExit>(GAME_EXIT_EVENT, (event) => handler(event.payload));
 }
 
 export type ProjectSource = "modrinth" | "curseforge" | "mcmod";

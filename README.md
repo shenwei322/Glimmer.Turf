@@ -121,13 +121,17 @@ cargo test --test architecture --locked
 
 - 版本来源：扫描游戏目录 `versions/*/*.json`，与下载中心共用同一目录设置；游戏目录在实例页概览中显示。
 - Java：按 `JAVA_HOME`、`PATH`、常见 JDK 安装目录、官方启动器 `runtime`、启动器自装 Temurin 顺序扫描，读取 `javaVersion.majorVersion` 选满足要求的最低版本；也可在设置中手动指定。启动时若未找到可用 Java、指定路径失效或版本低于要求，首页与实例管理页会弹出「Java 运行环境未就绪」，显示诊断原因与所需/推荐版本；点「一键安装 Java N」自动下载安装对应的 Adoptium Temurin JRE（优先清华 TUNA 镜像、失败回退官方源，按 API 的 SHA256 校验），设为默认运行时、清除该实例失效的 Java 路径覆盖后自动重试启动。
-- 启动参数按版本 JSON 的 `arguments.jvm` / `arguments.game` 拼装（旧版走 `minecraftArguments`），替换账户、资源、classpath、natives 占位符；Windows 下用 `javaw.exe`。
+- 启动参数按版本 JSON 的 `arguments.jvm` / `arguments.game` 拼装（旧版走 `minecraftArguments`），替换账户、资源、classpath、natives 占位符；Windows 下用 `java.exe` 配合 `CREATE_NO_WINDOW` 启动，以便捕获 stdout/stderr 写入实例日志。
 - `inheritsFrom` 会递归合并父版本：库按 `name` 去重覆盖，`arguments` 追加，其余字段子版本优先；classpath 使用父版本的客户端 jar。
-- 账户来自本机账户配置：离线账户 UUID 由用户名按 Java OfflinePlayer 规则派生；微软账户走设备码授权，令牌到期前 5 分钟自动刷新；刷新网络阶段不持有账户锁，返回后只把令牌与到期时间合并进最新账户表，等待期间的新增、删除、改名或切换不会被旧快照覆盖；第三方 Yggdrasil 账户使用登录返回的 accessToken 与服务器地址启动，不再误走微软刷新。
-- 游戏输出写入 `versions/<实例>/logs/turf-launcher.log`，Minecraft 自身日志仍在 `versions/<实例>/logs/latest.log`；启动失败弹窗与进程异常退出检测按对应实例读取该会话日志。
-- 启动前检查使用「全局设置 + 实例覆盖」后的 Effective 配置，与真正启动时的 Java / 内存选择保持一致；同一实例不允许重复启动。
-- 首页启动可取消：检查、补全与启动等待期间取消会停止后续流程；进程已创建后取消按钮禁用并提示正在进入游戏，避免隐藏已启动的进程。
-- 首页与实例页的启动按钮调用同一命令；运行页通过 `game_process_stats` 读取真实 PID、工作集/峰值/提交内存、占整机 CPU（两次采样归一化到逻辑核数，首次为 `—`）与句柄数，并保留约 48 秒的内存/CPU 趋势；每个进程独立采样与展示。结束进程需二次确认，确认后终止该 Java 进程。
+- 账户来自本机账户配置：离线账户 UUID 由用户名按 Java OfflinePlayer 规则派生；微软账户走设备码授权，令牌到期前 5 分钟自动刷新。Windows 下 access/refresh token 使用当前用户 DPAPI 加密后写入 `accounts.json`，旧明文文件首次加载时自动迁移；OAuth 刷新返回轮换后的 refresh token 时先落盘再继续 Xbox/Minecraft 验证，后续步骤失败也不会丢失新令牌。刷新网络阶段不持有账户锁，返回后只更新目标账户；第三方 Yggdrasil 账户使用登录返回的 accessToken 与服务器地址启动，不走微软刷新。
+- 游戏输出写入 `versions/<实例>/logs/turf-launcher.log`，Minecraft 自身日志仍在 `versions/<实例>/logs/latest.log`。每个游戏进程有独立监视线程：启动后等待 1.5 秒确认进程仍存活，秒退会直接作为启动失败返回退出码与日志归因；运行期间退出会发出 `game://exited`，记录退出码并自动分析异常退出日志，界面显示异常原因、处理建议与会话日志尾部，正常退出只移除运行项。
+- 启动前检查、JVM 参数和界面展示共用后端的运行时内存解析：自动模式取可用物理内存的一半，向下取整到 1 GiB 并限制在 2–16 GiB，读取失败回退 4 GiB；自定义模式和实例内存覆盖优先。设置页、首页、预检与真正传给 JVM 的 `-Xmx` 使用同一结果；同一实例不允许重复启动。
+- 首页启动可取消：检查、补全等待阶段取消会停止前端后续流程，后端已经开始的补全任务不会被撤销；提交 `start_game` 请求后取消按钮立即禁用，避免进程已创建却被界面隐藏。
+- 首页与实例页的启动按钮调用同一命令；运行页通过 `game_process_stats` 读取真实 PID、工作集/峰值/提交内存、占整机 CPU（两次采样归一化到逻辑核数，首次为 `—`）与句柄数，并保留约 48 秒的内存/CPU 趋势；每个进程独立采样与展示。结束进程需二次确认；结束请求先终止进程，再等待监视线程确认退出并清理运行项。
+
+## 遥测与网络
+
+- 默认 `telemetry=false`，不会发送启动计数。可在「设置 → 日志与诊断 → 匿名启动统计」显式开启；开启后每次成功启动只向自建更新服务发送一次无载荷计数请求，不包含账户、实例、文件或日志内容。前端与后端都检查该开关。
 
 限制：不做登录校验，进服会被服务端拒绝；微软登录使用公开客户端 ID，尚未用真实账户端到端验证；第三方账户暂不自动续期令牌，过期后需重新登录。
 

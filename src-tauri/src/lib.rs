@@ -230,6 +230,7 @@ pub fn run() {
             commands::clear_finished_downloads,
             commands::start_file_download,
             commands::get_settings,
+            commands::runtime_memory_mb,
             commands::launcher_layout,
             commands::save_settings,
             commands::open_game_dir,

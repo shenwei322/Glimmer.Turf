@@ -97,7 +97,7 @@ pub fn instance_settings(
 pub fn effective_settings(state: State<'_, AppState>, version_id: String) -> Settings {
     let settings = settings_of(&state);
     let game_dir = PathBuf::from(&settings.game_dir);
-    settings.effective(&instance::override_of(&game_dir, &version_id))
+    settings.runtime(&instance::override_of(&game_dir, &version_id))
 }
 
 #[tauri::command]
@@ -208,6 +208,11 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
+pub fn runtime_memory_mb(state: State<'_, AppState>) -> u32 {
+    settings_of(&state).resolved_memory_mb()
+}
+
+#[tauri::command]
 pub fn launcher_layout() -> settings::Layout {
     settings::layout().clone()
 }
@@ -307,7 +312,7 @@ pub fn preflight(
 ) -> Result<preflight::PreflightReport, String> {
     let settings = settings_of(&state);
     let game_dir = PathBuf::from(&settings.game_dir);
-    let effective = settings.effective(&instance::override_of(&game_dir, &version_id));
+    let effective = settings.runtime(&instance::override_of(&game_dir, &version_id));
     let account = account::active(&accounts_of(&state));
     Ok(preflight::check(
         &effective,
@@ -335,7 +340,7 @@ pub struct LaunchEnvironment {
 pub fn launch_environment(state: State<'_, AppState>, version_id: String) -> LaunchEnvironment {
     let settings = settings_of(&state);
     let game_dir = PathBuf::from(&settings.game_dir);
-    let effective = settings.effective(&instance::override_of(&game_dir, &version_id));
+    let effective = settings.runtime(&instance::override_of(&game_dir, &version_id));
     let manifest = crate::version::manifest::read(&game_dir, &version_id);
     let required_java = match &manifest {
         Ok(found) => java::required_major(&found.json, &version_id),
@@ -639,21 +644,7 @@ pub fn launch_log_tail(
         Some(id) => launch::log_path(&game_dir, id),
         None => game_dir.join("logs").join("turf-launcher.log"),
     };
-    // 游戏输出可能夹带非 UTF-8 字节，read_to_string 会整体失败，这里按有损解码处理。
-    let bytes = std::fs::read(&path).map_err(|error| format!("读取启动日志失败：{error}"))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    // 只取最后一次启动之后的内容，避免把上一次会话的日志混进失败弹窗。
-    let begin = lines
-        .iter()
-        .rposition(|line| line.starts_with("===== 启动"))
-        .unwrap_or(0);
-    let session = &lines[begin..];
-    let start = session.len().saturating_sub(limit.clamp(1, 2000));
-    Ok(session[start..]
-        .iter()
-        .map(|line| (*line).to_owned())
-        .collect())
+    launch::read_log_tail(&path, limit)
 }
 
 #[tauri::command]
@@ -1078,10 +1069,14 @@ pub async fn fetch_announcements(state: State<'_, AppState>) -> Result<Vec<Annou
         .collect())
 }
 
-/// 启动成功后的匿名计数，失败不影响启动流程。
+/// 启动成功后的匿名计数；默认关闭，只有设置中明确开启遥测才发送，失败不影响启动流程。
 #[tauri::command]
 pub async fn report_launch(state: State<'_, AppState>) -> Result<(), String> {
-    let base = update_base(&settings_of(&state));
+    let settings = settings_of(&state);
+    if !settings.telemetry {
+        return Ok(());
+    }
+    let base = update_base(&settings);
     let _ = state
         .http
         .post(format!("{base}/api/stats/launch"))

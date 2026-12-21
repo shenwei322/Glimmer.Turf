@@ -100,6 +100,33 @@ impl Settings {
         out
     }
 
+    /// 自动模式按可用物理内存的一半分配，收敛到 1 GiB 整数倍与 2–16 GiB；读取失败回退 4 GiB。
+    pub fn resolved_memory_with(&self, memory: &crate::system::MemoryInfo) -> u32 {
+        if !self.memory_auto {
+            return self.memory_mb.clamp(512, 32768);
+        }
+        auto_memory_mb(memory)
+    }
+
+    pub fn resolved_memory_mb(&self) -> u32 {
+        self.resolved_memory_with(&crate::system::memory())
+    }
+
+    /// 启动、预检和设置展示共用的只读运行时视图：内存已解析成最终传给 JVM 的 MB。
+    pub fn runtime(&self, instance: &crate::instance::InstanceOverride) -> Settings {
+        self.runtime_with(instance, &crate::system::memory())
+    }
+
+    pub fn runtime_with(
+        &self,
+        instance: &crate::instance::InstanceOverride,
+        memory: &crate::system::MemoryInfo,
+    ) -> Settings {
+        let mut out = self.effective(instance);
+        out.memory_mb = out.resolved_memory_with(memory);
+        out
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.connections = self.connections.clamp(1, 128);
         self.memory_mb = self.memory_mb.clamp(512, 32768);
@@ -132,6 +159,14 @@ impl Settings {
         self.update_url = DEFAULT_UPDATE_URL.to_owned();
         self
     }
+}
+
+pub fn auto_memory_mb(memory: &crate::system::MemoryInfo) -> u32 {
+    if memory.total_mb == 0 {
+        return 4096;
+    }
+    let half_gib = memory.available_mb / 2 / 1024;
+    (half_gib * 1024).clamp(2048, 16384) as u32
 }
 
 /// 启动器的目录布局。可执行文件同级存在 `Turf` 或 `.minecraft` 时按便携布局运行。
@@ -312,6 +347,53 @@ mod tests {
         let untouched = base.effective(&crate::instance::InstanceOverride::default());
         assert_eq!(untouched.memory_mb, base.memory_mb);
         assert!(untouched.memory_auto);
+    }
+
+    #[test]
+    fn auto_memory_uses_half_available_memory_with_bounds() {
+        let memory = |total_mb, available_mb| crate::system::MemoryInfo {
+            total_mb,
+            available_mb,
+        };
+        assert_eq!(auto_memory_mb(&memory(0, 0)), 4096);
+        assert_eq!(auto_memory_mb(&memory(32768, 16384)), 8192);
+        assert_eq!(auto_memory_mb(&memory(32768, 2000)), 2048);
+        assert_eq!(auto_memory_mb(&memory(65536, 49152)), 16384);
+        assert_eq!(auto_memory_mb(&memory(16384, 5120)), 2048);
+    }
+
+    #[test]
+    fn runtime_resolves_auto_memory_and_respects_instance_override() {
+        let memory = crate::system::MemoryInfo {
+            total_mb: 32768,
+            available_mb: 16384,
+        };
+        let base = Settings::default();
+        let automatic = base.runtime_with(&crate::instance::InstanceOverride::default(), &memory);
+        assert_eq!(automatic.memory_mb, 8192);
+        assert!(automatic.memory_auto);
+
+        let overridden = base.runtime_with(
+            &crate::instance::InstanceOverride {
+                memory_mb: Some(6144),
+                ..crate::instance::InstanceOverride::default()
+            },
+            &memory,
+        );
+        assert_eq!(overridden.memory_mb, 6144);
+        assert!(!overridden.memory_auto);
+
+        let custom = Settings {
+            memory_auto: false,
+            memory_mb: 3072,
+            ..Settings::default()
+        };
+        assert_eq!(
+            custom
+                .runtime_with(&crate::instance::InstanceOverride::default(), &memory)
+                .memory_mb,
+            3072
+        );
     }
 
     #[test]

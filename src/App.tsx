@@ -17,7 +17,14 @@ import { VersionsPage } from "./pages/VersionsPage";
 import { loaderLabel, type Account, type Loader, type RunningGame } from "./data";
 import { applyAppearance, loadAppearance } from "./lib/appearance";
 import { ACCOUNTS_CHANGED_EVENT } from "./lib/accountEvents";
-import { downloadApi, isDesktop, toLoader, type GameStatus } from "./lib/download";
+import {
+  downloadApi,
+  isDesktop,
+  toLoader,
+  watchGameExit,
+  type GameStatus,
+  type LogAnalysis,
+} from "./lib/download";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { PageId } from "./types";
 import "./styles/pages.css";
@@ -48,7 +55,13 @@ export default function App() {
   const [accountList, setAccountList] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState("");
   const [running, setRunning] = useState<RunningGame[]>([]);
-  const [crash, setCrash] = useState<{ versionId: string; log: string[] } | null>(null);
+  const [crash, setCrash] = useState<{
+    versionId: string;
+    pid: number;
+    exitCode: number | null;
+    log: string[];
+    analysis: LogAnalysis | null;
+  } | null>(null);
   const [droppedPack, setDroppedPack] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -192,22 +205,13 @@ export default function App() {
     // 立即同步一次运行列表，把实例配置里的真实图标与游戏版本补到刚加入的进程上。
     syncRunningRef.current();
 
-    // 启动计数上报自建更新服务；离线或服务未部署时静默失败。
-    if (isDesktop()) void downloadApi.reportLaunch().catch(() => undefined);
-
-    window.setTimeout(() => {
-      if (!isDesktop()) return;
+    // 是否真正发送由后端 telemetry 设置再次门控；默认关闭，离线或服务不可用时静默失败。
+    if (isDesktop()) {
       void downloadApi
-        .gameStatus()
-        .then((list) => {
-          if (list.some((game) => game.pid === status.pid)) return;
-          return downloadApi
-            .launchLogTail(120, versionId)
-            .then((log) => setCrash({ versionId, log }))
-            .catch(() => setCrash({ versionId, log: [] }));
-        })
+        .getSettings()
+        .then((settings) => (settings.telemetry ? downloadApi.reportLaunch() : undefined))
         .catch(() => undefined);
-    }, 8000);
+    }
   };
 
   const stopGame = (id: string) => {
@@ -267,6 +271,37 @@ export default function App() {
       window.clearInterval(timer);
     };
   }, []);
+
+  useEffect(() => {
+    if (!isDesktop()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void watchGameExit((payload) => {
+      if (disposed) return;
+      setRunning((prev) => prev.filter((game) => game.pid !== payload.pid));
+      if (payload.stopped) return;
+      if (payload.abnormal) {
+        setCrash({
+          versionId: payload.versionId,
+          pid: payload.pid,
+          exitCode: payload.exitCode,
+          log: payload.logTail,
+          analysis: payload.analysis,
+        });
+      } else {
+        showToast(`游戏已退出：${payload.versionId}`);
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [showToast]);
 
   useEffect(() => {
     const onHashChange = () => setPage(pageFromHash());
@@ -446,15 +481,27 @@ export default function App() {
 
       <Modal
         open={crash !== null}
-        title="游戏启动失败"
+        title="游戏异常退出"
         onClose={() => setCrash(null)}
         width={640}
       >
         {crash && (
           <>
             <p className="launch-error-message" data-modal-item>
-              {crash.versionId} 的进程启动后已退出，请检查下面的日志。
+              {crash.versionId} 的游戏进程异常退出
+              {crash.exitCode !== null ? `（退出码 ${crash.exitCode}）` : "（退出码未知）"}。
+              {crash.analysis?.issues.length ? "已根据日志给出可能原因：" : "请检查下面的日志。"}
             </p>
+            {crash.analysis && crash.analysis.issues.length > 0 && (
+              <div className="launch-error-issues" data-modal-item>
+                {crash.analysis.issues.map((issue) => (
+                  <div className="launch-error-issue" key={`${issue.line}-${issue.title}`}>
+                    <strong>{issue.title}</strong>
+                    <span>{issue.suggestion}</span>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="launch-error-log" data-modal-item>
               {crash.log.length ? (
                 crash.log.map((line, index) => (

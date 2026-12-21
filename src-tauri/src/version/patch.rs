@@ -37,7 +37,7 @@ pub fn build(settings: &Settings, version_id: &str) -> Result<LaunchPatch, Strin
     }
     let game_root =
         crate::instance::game_root(&game_dir, version_id).unwrap_or_else(|| game_dir.clone());
-    let effective = settings.effective(&crate::instance::override_of(&game_dir, version_id));
+    let effective = settings.runtime(&crate::instance::override_of(&game_dir, version_id));
 
     Ok(LaunchPatch {
         version_id: version_id.to_owned(),

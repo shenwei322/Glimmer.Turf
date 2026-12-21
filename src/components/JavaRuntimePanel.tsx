@@ -46,19 +46,13 @@ function gib(mb: number) {
   return `${(mb / 1024).toFixed(1)} GiB`;
 }
 
-/// 自动模式按可用内存的一半分配，并收敛到 1 GiB 的整数倍与 32 GiB 上限。
-function autoMemory(memory: MemoryInfo | null) {
-  if (!memory || memory.totalMb <= 0) return 4096;
-  const half = Math.floor(memory.availableMb / 2 / 1024) * 1024;
-  return Math.min(Math.max(half, 2048), 16384);
-}
-
 export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
   const [entries, setEntries] = useState<JavaEntry[]>([]);
   const [scanning, setScanning] = useState(false);
   const [showInvalid, setShowInvalid] = useState(false);
   const [memory, setMemory] = useState<MemoryInfo | null>(null);
+  const [resolvedMemory, setResolvedMemory] = useState<number | null>(null);
   const [memoryDraft, setMemoryDraft] = useState<number | null>(null);
   const [argsDraft, setArgsDraft] = useState("");
   const [javaOpen, setJavaOpen] = useState(false);
@@ -88,6 +82,12 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
       .systemMemory()
       .then((value) => {
         if (alive) setMemory(value);
+      })
+      .catch(() => undefined);
+    downloadApi
+      .runtimeMemoryMb()
+      .then((value) => {
+        if (alive) setResolvedMemory(value);
       })
       .catch(() => undefined);
     downloadApi
@@ -130,6 +130,10 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
       try {
         const saved = await downloadApi.saveSettings(next);
         confirmedSettingsRef.current = saved;
+        if ("memoryAuto" in patch || "memoryMb" in patch) {
+          const resolved = await downloadApi.runtimeMemoryMb().catch(() => null);
+          if (resolved !== null) setResolvedMemory(resolved);
+        }
         if (settingsRef.current === next) {
           settingsRef.current = saved;
           setSettings(saved);
@@ -227,7 +231,6 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
   );
   const validCount = entries.filter((entry) => entry.valid).length;
 
-  const autoValue = autoMemory(memory);
   const memoryMode: MemoryMode = settings?.memoryAuto === false ? "custom" : "auto";
   const memoryValue = memoryDraft ?? settings?.memoryMb ?? 4096;
 
@@ -240,7 +243,7 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
 
   const total = memory?.totalMb ?? 0;
   const systemUsed = memory ? Math.max(memory.totalMb - memory.availableMb, 0) : 0;
-  const allocated = memoryMode === "auto" ? autoValue : memoryValue;
+  const allocated = resolvedMemory ?? settings?.memoryMb ?? 4096;
   const free = Math.max(total - systemUsed - allocated, 0);
   const percent = (value: number) => (total > 0 ? (value / total) * 100 : 0);
 

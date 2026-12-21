@@ -354,6 +354,23 @@ fn wait_log_readers(done: mpsc::Receiver<()>, count: usize) {
     }
 }
 
+fn watch_child(handle: &GameHandle) -> (Option<i32>, String) {
+    loop {
+        let status = {
+            let mut child = handle
+                .child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            child.try_wait()
+        };
+        match status {
+            Ok(Some(status)) => return (status.code(), String::new()),
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(error) => return (None, format!("读取进程退出状态失败：{error}")),
+        }
+    }
+}
+
 fn monitor_process(
     app: tauri::AppHandle,
     game: GameState,
@@ -363,21 +380,7 @@ fn monitor_process(
     log_done: mpsc::Receiver<()>,
     reader_count: usize,
 ) {
-    let (exit_code, monitor_error) = loop {
-        let status = {
-            let mut child = handle
-                .child
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            child.try_wait()
-        };
-        match status {
-            Ok(Some(status)) => break (status.code(), String::new()),
-            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
-            Err(error) => break (None, format!("读取进程退出状态失败：{error}")),
-        }
-    };
-
+    let (exit_code, monitor_error) = watch_child(&handle);
     wait_log_readers(log_done, reader_count);
     let stopped = handle.stop_requested.load(Ordering::SeqCst);
     let abnormal = exit_is_abnormal(exit_code, stopped, &monitor_error);
@@ -666,10 +669,8 @@ mod tests {
                 started_at: 1,
             },
         );
-        let exit_code = {
-            let mut child = handle.child.lock().expect("child lock");
-            child.wait().expect("wait child").code()
-        };
+        let (exit_code, monitor_error) = watch_child(&handle);
+        assert!(monitor_error.is_empty());
         let exit = GameExit {
             version_id: "test".to_owned(),
             pid: 1,
@@ -678,7 +679,7 @@ mod tests {
             exit_code,
             stopped: false,
             abnormal: exit_is_abnormal(exit_code, false, ""),
-            error: String::new(),
+            error: monitor_error,
             analysis: None,
             log_tail: Vec::new(),
         };
@@ -688,6 +689,30 @@ mod tests {
             .announce_after_grace()
             .expect_err("早退应返回给启动命令");
         assert_eq!(returned.exit_code, Some(0));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn watch_child_reports_nonzero_exit_code() {
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "7"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd");
+        let handle = GameHandle::new(
+            child,
+            GameStatus {
+                version_id: "test".to_owned(),
+                pid: 1,
+                started_at: 1,
+            },
+        );
+        let (exit_code, monitor_error) = watch_child(&handle);
+        assert_eq!(exit_code, Some(7));
+        assert!(monitor_error.is_empty());
+        assert!(exit_is_abnormal(exit_code, false, &monitor_error));
+        assert!(!exit_is_abnormal(exit_code, true, &monitor_error));
     }
 
     #[test]

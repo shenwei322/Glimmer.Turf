@@ -1069,19 +1069,20 @@ pub async fn fetch_announcements(state: State<'_, AppState>) -> Result<Vec<Annou
         .collect())
 }
 
+fn launch_report_url(settings: &Settings) -> Option<String> {
+    if !settings.telemetry {
+        return None;
+    }
+    Some(format!("{}/api/stats/launch", update_base(settings)))
+}
+
 /// 启动成功后的匿名计数；默认关闭，只有设置中明确开启遥测才发送，失败不影响启动流程。
 #[tauri::command]
 pub async fn report_launch(state: State<'_, AppState>) -> Result<(), String> {
-    let settings = settings_of(&state);
-    if !settings.telemetry {
+    let Some(url) = launch_report_url(&settings_of(&state)) else {
         return Ok(());
-    }
-    let base = update_base(&settings);
-    let _ = state
-        .http
-        .post(format!("{base}/api/stats/launch"))
-        .send()
-        .await;
+    };
+    let _ = state.http.post(url).send().await;
     Ok(())
 }
 
@@ -1431,4 +1432,23 @@ pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, Str
         vendor: info.vendor,
         valid: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_report_requires_explicit_opt_in() {
+        let mut settings = Settings::default();
+        assert!(!settings.telemetry, "遥测默认必须关闭");
+        assert!(launch_report_url(&settings).is_none());
+
+        settings.telemetry = true;
+        settings.update_url = "https://example.test/".to_owned();
+        assert_eq!(
+            launch_report_url(&settings).as_deref(),
+            Some("https://example.test/api/stats/launch")
+        );
+    }
 }

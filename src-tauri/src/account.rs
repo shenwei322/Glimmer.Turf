@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -313,8 +313,8 @@ fn decode_store(text: &str) -> Result<(AccountStore, bool), String> {
     Ok((store, legacy_plaintext))
 }
 
-pub fn load() -> AccountStore {
-    let Ok(text) = fs::read_to_string(file()) else {
+fn load_from(path: &Path) -> AccountStore {
+    let Ok(text) = fs::read_to_string(path) else {
         return AccountStore::default();
     };
     let (mut store, legacy_plaintext) = match decode_store(&text) {
@@ -336,18 +336,27 @@ pub fn load() -> AccountStore {
         store.active_id = store.accounts[0].info.id.clone();
     }
     if legacy_plaintext {
-        if let Err(error) = save(&store) {
+        if let Err(error) = save_to_path(path, &store) {
             eprintln!("[account] 旧账户令牌加密迁移失败：{error}");
         }
     }
     store
 }
 
-pub fn save(store: &AccountStore) -> Result<(), String> {
-    fs::create_dir_all(crate::settings::config_dir())
-        .map_err(|error| format!("无法创建账户目录：{error}"))?;
+fn save_to_path(path: &Path, store: &AccountStore) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| format!("无法创建账户目录：{error}"))?;
+    }
     let text = encode_store(store)?;
-    fs::write(file(), text).map_err(|error| format!("账户写入失败：{error}"))
+    fs::write(path, text).map_err(|error| format!("账户写入失败：{error}"))
+}
+
+pub fn load() -> AccountStore {
+    load_from(&file())
+}
+
+pub fn save(store: &AccountStore) -> Result<(), String> {
+    save_to_path(&file(), store)
 }
 
 pub fn offline_uuid(username: &str) -> String {
@@ -1232,6 +1241,41 @@ mod tests {
         let (decoded, legacy) = decode_store(&text).expect("decode legacy");
         assert!(legacy);
         assert_eq!(decoded.accounts[0].access_token, "legacy-access");
+    }
+
+    #[test]
+    fn legacy_plaintext_file_is_migrated_on_load() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "turf-account-migration-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp account dir");
+        let path = dir.join("accounts.json");
+        let mut store = authlib_store("legacy-access-secret");
+        store.accounts[0].refresh_token = "legacy-refresh-secret".to_owned();
+        fs::write(&path, serde_json::to_string_pretty(&store).unwrap()).expect("write legacy");
+
+        let loaded = load_from(&path);
+        assert_eq!(loaded.accounts[0].access_token, "legacy-access-secret");
+        assert_eq!(loaded.accounts[0].refresh_token, "legacy-refresh-secret");
+        let disk = fs::read_to_string(&path).expect("read migrated file");
+        #[cfg(target_os = "windows")]
+        {
+            assert!(!disk.contains("legacy-access-secret"));
+            assert!(!disk.contains("legacy-refresh-secret"));
+            assert!(disk.contains(SECRET_PREFIX));
+            let (decoded, legacy) = decode_store(&disk).expect("decode migrated file");
+            assert!(!legacy);
+            assert_eq!(decoded.accounts[0].access_token, "legacy-access-secret");
+            assert_eq!(decoded.accounts[0].refresh_token, "legacy-refresh-secret");
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = disk;
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(target_os = "windows")]

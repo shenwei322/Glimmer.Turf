@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod account;
+mod analysis;
 mod commands;
 mod curseforge;
 mod download;
@@ -123,8 +124,11 @@ fn resolve_proxy(settings: &settings::Settings) -> Option<String> {
 }
 
 /// 国内直连更快的域名不进代理，避免开着全局代理反而拖慢下载。
+/// 加载器元数据与 maven 也列在这里：本地代理若只转发 HTTP、HTTPS 一律失败，
+/// 这些源会表现为"没有可用的加载器版本"，而直连是通的。
 const NO_PROXY: &str =
-    "localhost,127.0.0.1,::1,.mcmod.cn,.bangbang93.com,.mojang.com,.minecraft.net";
+    "localhost,127.0.0.1,::1,.mcmod.cn,.bangbang93.com,.mojang.com,.minecraft.net,\
+.minecraftforge.net,.neoforged.net,.fabricmc.net,.quiltmc.org";
 
 pub struct AppState {
     pub http: reqwest::Client,
@@ -233,14 +237,18 @@ pub fn run() {
             commands::probe_java,
             commands::install_java,
             commands::system_memory,
+            commands::system_info,
+            commands::disk_space,
             commands::open_url,
             commands::preflight,
+            commands::launch_environment,
             commands::repair_version,
             commands::start_game,
             commands::stop_game,
             commands::game_status,
             commands::list_accounts,
             commands::add_offline_account,
+            commands::offline_uuid,
             commands::select_account,
             commands::remove_account,
             commands::update_account,
@@ -249,11 +257,17 @@ pub fn run() {
             commands::finish_microsoft_login,
             commands::instance_overview,
             commands::instance_resources,
+            commands::resource_install_dir,
+            commands::set_resource_icon,
             commands::set_resource_enabled,
             commands::delete_resource,
             commands::delete_instance,
+            commands::rename_instance,
+            commands::duplicate_instance,
+            commands::export_instance,
             commands::open_path,
             commands::read_instance_log,
+            commands::analyze_instance_log,
             commands::launch_log_tail,
             commands::set_instance_isolated,
             commands::instance_settings,
@@ -262,10 +276,12 @@ pub fn run() {
             commands::translate_text,
             commands::translate_query,
             commands::game_memory,
+            commands::game_process_stats,
             commands::list_loader_versions,
             commands::install_loader,
             commands::preview_modpack,
             commands::import_modpack,
+            commands::install_modpack_url,
             commands::search_curseforge,
             commands::curseforge_detail,
             commands::curseforge_files,
@@ -307,4 +323,26 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Turf Launcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 加载器元数据与 maven 必须直连：本地代理只转发 HTTP 时，走代理会拿到空列表，
+    /// 界面表现为「没有可用的 Forge / Fabric」，而直连是通的。
+    #[test]
+    fn loader_hosts_bypass_proxy() {
+        for host in [
+            ".minecraftforge.net",
+            ".neoforged.net",
+            ".fabricmc.net",
+            ".quiltmc.org",
+        ] {
+            assert!(
+                NO_PROXY.contains(host),
+                "{host} 不在 NO_PROXY 里，走本地代理会拿不到加载器版本"
+            );
+        }
+    }
 }

@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -28,6 +29,8 @@ pub struct AccountRecord {
     pub info: AccountInfo,
     pub access_token: String,
     pub refresh_token: String,
+    /// 第三方认证服务地址，仅“第三方账户”使用。
+    pub server: String,
 }
 
 impl Default for AccountRecord {
@@ -42,6 +45,7 @@ impl Default for AccountRecord {
             },
             access_token: String::new(),
             refresh_token: String::new(),
+            server: String::new(),
         }
     }
 }
@@ -87,6 +91,8 @@ pub struct LaunchAccount {
     pub uuid: String,
     pub access_token: String,
     pub account_type: String,
+    /// 第三方 Yggdrasil 服务根地址；非空时启动注入 authlib-injector。
+    pub server: String,
 }
 
 #[derive(Clone, Deserialize)]
@@ -155,6 +161,25 @@ pub fn offline_uuid(username: &str) -> String {
     )
 }
 
+fn normalize_uuid(value: &str) -> Result<String, String> {
+    let hex: String = value
+        .chars()
+        .filter(|char| *char != '-')
+        .collect::<String>()
+        .to_lowercase();
+    if hex.len() != 32 || !hex.chars().all(|char| char.is_ascii_hexdigit()) {
+        return Err("UUID 需为 32 位十六进制或标准 36 位格式".to_owned());
+    }
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
 pub fn offline(username: &str) -> AccountRecord {
     let username = username.trim();
     let username = if username.is_empty() {
@@ -198,6 +223,73 @@ pub fn add_offline(store: &mut AccountStore, username: &str) -> Result<AccountIn
     Ok(info)
 }
 
+/// 离线账户改用户名时 UUID 会跟着重算（沿用 OfflinePlayer 算法），
+/// 显式传入 UUID 则覆盖；正版账户的 UUID 由 Mojang 决定，只允许改本地显示名。
+pub fn update(
+    store: &mut AccountStore,
+    id: &str,
+    username: Option<&str>,
+    uuid: Option<&str>,
+) -> Result<AccountInfo, String> {
+    let index = store
+        .accounts
+        .iter()
+        .position(|account| account.info.id == id)
+        .ok_or_else(|| "账户不存在".to_owned())?;
+
+    let current = store.accounts[index].info.clone();
+    let offline = current.account_type == "离线账户";
+
+    let name = username
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(value) = name.as_deref() {
+        let length = value.chars().count();
+        if !(3..=16).contains(&length) {
+            return Err("用户名需为 3-16 个字符".to_owned());
+        }
+    }
+
+    let custom = uuid
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_uuid)
+        .transpose()?;
+    if custom.is_some() && !offline {
+        return Err("正版账户的 UUID 由 Mojang 决定，无法修改".to_owned());
+    }
+
+    let next_name = name.clone().unwrap_or_else(|| current.username.clone());
+    let next_uuid = match (&custom, offline) {
+        (Some(value), _) => value.clone(),
+        (None, true) if name.is_some() => offline_uuid(&next_name),
+        _ => current.uuid.clone(),
+    };
+    let next_id = if offline {
+        format!("offline:{next_uuid}")
+    } else {
+        current.id.clone()
+    };
+
+    if store
+        .accounts
+        .iter()
+        .any(|account| account.info.id == next_id && account.info.id != current.id)
+    {
+        return Err("该 UUID 已被其他账户占用".to_owned());
+    }
+
+    store.accounts[index].info.username = next_name;
+    store.accounts[index].info.uuid = next_uuid;
+    store.accounts[index].info.id = next_id.clone();
+    if store.active_id == current.id {
+        store.active_id = next_id;
+    }
+    save(store)?;
+    Ok(store.accounts[index].info.clone())
+}
+
 pub fn select(store: &mut AccountStore, id: &str) -> Result<(), String> {
     if !store.accounts.iter().any(|account| account.info.id == id) {
         return Err("账户不存在".to_owned());
@@ -234,14 +326,120 @@ pub fn active(store: &AccountStore) -> LaunchAccount {
             uuid: account.info.uuid.clone(),
             access_token: account.access_token.clone(),
             account_type: account.info.account_type.clone(),
+            server: account.server.clone(),
         },
         None => LaunchAccount {
             username: "Player".to_owned(),
             uuid: offline_uuid("Player"),
             access_token: String::new(),
             account_type: "离线账户".to_owned(),
+            server: String::new(),
         },
     }
+}
+
+/// 第三方 Yggdrasil：地址拼接与响应解析抽成纯函数，登录流程只做编排。
+fn authlib_endpoint(server: &str, path: &str) -> String {
+    format!("{}/authserver/{path}", server.trim().trim_end_matches('/'))
+}
+
+#[derive(Clone, Deserialize)]
+struct AuthlibProfile {
+    id: String,
+    name: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct AuthlibToken {
+    #[serde(rename = "accessToken")]
+    access_token: String,
+    #[serde(rename = "selectedProfile", default)]
+    selected_profile: Option<AuthlibProfile>,
+    #[serde(rename = "availableProfiles", default)]
+    available_profiles: Vec<AuthlibProfile>,
+}
+
+fn parse_authlib(text: &str) -> Result<(String, AuthlibProfile), String> {
+    let token: AuthlibToken =
+        serde_json::from_str(text).map_err(|error| format!("解析认证响应失败：{error}"))?;
+    let profile = token
+        .selected_profile
+        .clone()
+        .or_else(|| token.available_profiles.first().cloned())
+        .ok_or("该账户没有可用的角色")?;
+    Ok((token.access_token, profile))
+}
+
+fn authlib_error(text: &str, status: reqwest::StatusCode) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|json| {
+            json.get("errorMessage")
+                .or_else(|| json.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("认证失败：HTTP {status}"))
+}
+
+/// 以 Yggdrasil 协议登录第三方服务；网络阶段只返回记录，不接触共享账户存储。
+pub async fn authenticate_authlib(
+    http: &reqwest::Client,
+    server: &str,
+    username: &str,
+    password: &str,
+) -> Result<AccountRecord, String> {
+    let endpoint = authlib_endpoint(server, "authenticate");
+    let body = serde_json::json!({
+        "agent": { "name": "Minecraft", "version": 1 },
+        "username": username,
+        "password": password,
+        "requestUser": false,
+    });
+    let response = http
+        .post(&endpoint)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|error| format!("连接认证服务器失败：{error}"))?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| format!("读取认证响应失败：{error}"))?;
+    if !status.is_success() {
+        return Err(authlib_error(&text, status));
+    }
+    let (access_token, profile) = parse_authlib(&text)?;
+    let uuid = normalize_uuid(&profile.id).unwrap_or(profile.id);
+    let id = format!("authlib:{uuid}");
+
+    Ok(AccountRecord {
+        info: AccountInfo {
+            id,
+            username: profile.name,
+            uuid,
+            account_type: "第三方账户".to_owned(),
+            expires_at: 0,
+        },
+        access_token,
+        refresh_token: String::new(),
+        server: server.trim().to_owned(),
+    })
+}
+
+/// 把第三方登录结果合并进最新账户表；同 UUID 的旧记录被替换，其余账户与并发修改保留。
+pub fn merge_authlib(
+    store: &mut AccountStore,
+    record: AccountRecord,
+) -> Result<AccountInfo, String> {
+    let id = record.info.id.clone();
+    let info = record.info.clone();
+    store.accounts.retain(|account| account.info.id != id);
+    store.active_id = id.clone();
+    store.accounts.push(record);
+    save(store)?;
+    Ok(info)
 }
 
 async fn json_request<T: DeserializeOwned>(
@@ -451,51 +649,117 @@ async fn microsoft_account(
     })
 }
 
-pub async fn ensure_active(
-    http: &reqwest::Client,
-    store: &mut AccountStore,
-) -> Result<LaunchAccount, String> {
-    let index = store
+enum ActivePlan {
+    Ready(LaunchAccount),
+    Refresh {
+        target_id: String,
+        refresh_token: String,
+    },
+}
+
+fn plan_active(store: &AccountStore) -> Result<ActivePlan, String> {
+    let Some(record) = store
         .accounts
         .iter()
-        .position(|account| account.info.id == store.active_id)
-        .unwrap_or(0);
-    if store.accounts[index].info.account_type == "离线账户" {
-        return Ok(active(store));
+        .find(|account| account.info.id == store.active_id)
+        .or_else(|| store.accounts.first())
+    else {
+        return Ok(ActivePlan::Ready(active(store)));
+    };
+    if record.info.account_type == "离线账户" {
+        return Ok(ActivePlan::Ready(active(store)));
     }
-    let record = store.accounts[index].clone();
+    if record.info.account_type == "第三方账户" {
+        if record.access_token.is_empty() {
+            return Err("第三方账户登录已失效，请在账户管理中重新登录".to_owned());
+        }
+        return Ok(ActivePlan::Ready(active(store)));
+    }
     if record.info.expires_at > now() + 300 && !record.access_token.is_empty() {
-        return Ok(active(store));
+        return Ok(ActivePlan::Ready(active(store)));
     }
     if record.refresh_token.is_empty() {
         return Err("微软登录已过期，请在账户管理中重新登录".to_owned());
     }
-    let token = token(
-        http,
-        &[
-            ("client_id", CLIENT_ID),
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &record.refresh_token),
-            ("scope", "XboxLive.signin offline_access"),
-        ],
-    )
-    .await?;
-    let info = microsoft_account(http, token.clone()).await?;
-    let refresh_token = token.refresh_token.unwrap_or(record.refresh_token);
-    store.accounts[index] = AccountRecord {
-        info: info.info,
-        access_token: info.access_token,
-        refresh_token,
-    };
-    save(store)?;
-    Ok(active(store))
+    Ok(ActivePlan::Refresh {
+        target_id: record.info.id.clone(),
+        refresh_token: record.refresh_token.clone(),
+    })
 }
 
-pub async fn add_device_account(
+/// 只更新指定账户的令牌与到期时间；网络等待期间新增、删除、改名或切换的其他账户都保留。
+fn merge_refreshed_tokens(
     store: &mut AccountStore,
+    target_id: &str,
+    expires_at: u64,
+    access_token: String,
+    refresh_token: String,
+) -> bool {
+    let Some(record) = store
+        .accounts
+        .iter_mut()
+        .find(|account| account.info.id == target_id)
+    else {
+        return false;
+    };
+    record.info.expires_at = expires_at;
+    record.access_token = access_token;
+    record.refresh_token = refresh_token;
+    true
+}
+
+/// 启动前解析当前活动账户：需要刷新时只在网络阶段使用快照，返回后重新加锁合并到最新账户表。
+pub async fn ensure_active_live(
+    http: &reqwest::Client,
+    accounts: &Arc<Mutex<AccountStore>>,
+) -> Result<LaunchAccount, String> {
+    for _ in 0..4 {
+        let plan = {
+            let store = accounts.lock().unwrap_or_else(|error| error.into_inner());
+            plan_active(&store)?
+        };
+        let (target_id, refresh_token) = match plan {
+            ActivePlan::Ready(account) => return Ok(account),
+            ActivePlan::Refresh {
+                target_id,
+                refresh_token,
+            } => (target_id, refresh_token),
+        };
+        let token = token(
+            http,
+            &[
+                ("client_id", CLIENT_ID),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &refresh_token),
+                ("scope", "XboxLive.signin offline_access"),
+            ],
+        )
+        .await?;
+        let refreshed = microsoft_account(http, token.clone()).await?;
+        let next_refresh = if refreshed.refresh_token.is_empty() {
+            refresh_token
+        } else {
+            refreshed.refresh_token
+        };
+        let mut store = accounts.lock().unwrap_or_else(|error| error.into_inner());
+        if merge_refreshed_tokens(
+            &mut store,
+            &target_id,
+            refreshed.info.expires_at,
+            refreshed.access_token,
+            next_refresh,
+        ) {
+            save(&store)?;
+        }
+    }
+    Err("账户状态在启动前持续变化，请重试".to_owned())
+}
+
+/// 等待微软设备码授权；网络阶段不持有账户锁，授权成功后只提交一条新记录。
+pub async fn finish_device_account(
     http: &reqwest::Client,
     device: &DeviceCode,
-) -> Result<AccountInfo, String> {
+) -> Result<AccountRecord, String> {
     let pending = finish_device(
         http,
         &device.device_code,
@@ -503,16 +767,186 @@ pub async fn add_device_account(
         device.expires_in,
     )
     .await?;
-    store
-        .accounts
-        .retain(|account| account.info.id != pending.info.id);
-    store.active_id = pending.info.id.clone();
-    let info = pending.info.clone();
-    store.accounts.push(AccountRecord {
+    Ok(AccountRecord {
         info: pending.info,
         access_token: pending.access_token,
         refresh_token: pending.refresh_token,
-    });
+        ..AccountRecord::default()
+    })
+}
+
+/// 将设备码登录结果并入最新账户表；登录期间新增或切换的其他账户不会被旧快照覆盖。
+fn apply_device_account(store: &mut AccountStore, record: AccountRecord) -> AccountInfo {
+    let info = record.info.clone();
+    store.accounts.retain(|account| account.info.id != info.id);
+    store.active_id = info.id.clone();
+    store.accounts.push(record);
+    info
+}
+
+pub fn merge_device_account(
+    store: &mut AccountStore,
+    record: AccountRecord,
+) -> Result<AccountInfo, String> {
+    let info = apply_device_account(store, record);
     save(store)?;
     Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authlib_endpoint_trims_trailing_slash() {
+        assert_eq!(
+            authlib_endpoint("https://littleskin.cn/api/yggdrasil/", "authenticate"),
+            "https://littleskin.cn/api/yggdrasil/authserver/authenticate"
+        );
+        assert_eq!(
+            authlib_endpoint("  https://example.com  ", "refresh"),
+            "https://example.com/authserver/refresh"
+        );
+    }
+
+    #[test]
+    fn parse_authlib_prefers_selected_profile() {
+        let text = r#"{
+            "accessToken": "token",
+            "selectedProfile": { "id": "abc", "name": "Steve" },
+            "availableProfiles": [{ "id": "def", "name": "Alex" }]
+        }"#;
+        let (token, profile) = parse_authlib(text).expect("parse");
+        assert_eq!(token, "token");
+        assert_eq!(profile.name, "Steve");
+
+        let fallback = r#"{"accessToken":"t","availableProfiles":[{"id":"def","name":"Alex"}]}"#;
+        let (_, profile) = parse_authlib(fallback).expect("fallback");
+        assert_eq!(profile.name, "Alex");
+
+        assert!(
+            parse_authlib(r#"{"accessToken":"t"}"#).is_err(),
+            "没有角色应报错"
+        );
+    }
+
+    #[test]
+    fn authlib_error_prefers_message_field() {
+        let status = reqwest::StatusCode::FORBIDDEN;
+        let message = authlib_error(
+            r#"{"error":"ForbiddenOperationException","errorMessage":"密码错误"}"#,
+            status,
+        );
+        assert_eq!(message, "密码错误");
+        assert_eq!(
+            authlib_error("not json", status),
+            "认证失败：HTTP 403 Forbidden"
+        );
+    }
+
+    fn authlib_store(token: &str) -> AccountStore {
+        AccountStore {
+            active_id: "authlib:player".to_owned(),
+            accounts: vec![AccountRecord {
+                info: AccountInfo {
+                    id: "authlib:player".to_owned(),
+                    username: "Player".to_owned(),
+                    uuid: "00000000000000000000000000000001".to_owned(),
+                    account_type: "第三方账户".to_owned(),
+                    expires_at: 0,
+                },
+                access_token: token.to_owned(),
+                refresh_token: String::new(),
+                server: "https://example.com/api/yggdrasil".to_owned(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn authlib_account_launches_without_microsoft_refresh() {
+        let http = reqwest::Client::new();
+        let accounts = Arc::new(Mutex::new(authlib_store("yggdrasil-access-token")));
+        let account = ensure_active_live(&http, &accounts)
+            .await
+            .expect("third-party account should not enter Microsoft refresh");
+        assert_eq!(account.account_type, "第三方账户");
+        assert_eq!(account.access_token, "yggdrasil-access-token");
+        assert_eq!(account.server, "https://example.com/api/yggdrasil");
+    }
+
+    #[tokio::test]
+    async fn authlib_account_without_token_reports_third_party_expiry() {
+        let http = reqwest::Client::new();
+        let accounts = Arc::new(Mutex::new(authlib_store("")));
+        let error = ensure_active_live(&http, &accounts)
+            .await
+            .expect_err("empty third-party token should be rejected");
+        assert!(error.contains("第三方账户"));
+    }
+
+    #[test]
+    fn refresh_merge_keeps_concurrent_account_changes() {
+        let mut store = authlib_store("old");
+        store.accounts[0].info.account_type = "微软账户".to_owned();
+        store.accounts[0].refresh_token = "refresh-old".to_owned();
+        // 网络刷新等待期间：改名、新增并切换到离线账户，再删除另一条记录。
+        store.accounts[0].info.username = "LocalName".to_owned();
+        let added = offline("Alex");
+        let added_id = added.info.id.clone();
+        store.accounts.push(added);
+        store.active_id = added_id.clone();
+
+        assert!(merge_refreshed_tokens(
+            &mut store,
+            "authlib:player",
+            now() + 3600,
+            "access-new".to_owned(),
+            "refresh-new".to_owned(),
+        ));
+        assert_eq!(
+            store.active_id, added_id,
+            "刷新不能抢走用户后来切换的活动账户"
+        );
+        assert_eq!(store.accounts.len(), 2, "刷新不能丢掉后来新增的账户");
+        assert_eq!(store.accounts[0].info.username, "LocalName");
+        assert_eq!(store.accounts[0].access_token, "access-new");
+        assert_eq!(store.accounts[0].refresh_token, "refresh-new");
+        assert!(!merge_refreshed_tokens(
+            &mut store,
+            "deleted-account",
+            now() + 3600,
+            String::new(),
+            String::new(),
+        ));
+    }
+
+    #[test]
+    fn device_merge_keeps_other_accounts_and_selects_new_one() {
+        let mut store = authlib_store("keep");
+        let added = offline("Alex");
+        let added_id = added.info.id.clone();
+        store.accounts.push(added);
+        store.active_id = added_id.clone();
+        let record = AccountRecord {
+            info: AccountInfo {
+                id: "microsoft:new".to_owned(),
+                username: "Official".to_owned(),
+                uuid: "new".to_owned(),
+                account_type: "微软账户".to_owned(),
+                expires_at: now() + 3600,
+            },
+            access_token: "ms-access".to_owned(),
+            refresh_token: "ms-refresh".to_owned(),
+            server: String::new(),
+        };
+        let info = apply_device_account(&mut store, record);
+        assert_eq!(info.id, "microsoft:new");
+        assert_eq!(store.active_id, "microsoft:new");
+        assert_eq!(store.accounts.len(), 3, "原账户与并发新增账户都保留");
+        assert!(store.accounts.iter().any(|item| item.info.id == added_id));
+        assert!(store
+            .accounts
+            .iter()
+            .any(|item| item.info.id == "authlib:player"));
+    }
 }

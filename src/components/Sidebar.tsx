@@ -1,7 +1,8 @@
 import { useLayoutEffect, useRef, type ComponentType } from "react";
 import gsap from "gsap";
-import { Activity, ChevronRight, Download, Layers, Play, Settings, UserRound } from "lucide-react";
-import { McVersionIcon } from "./McVersionIcon";
+import { ChevronRight, Download, Layers, Play, Settings, UserRound } from "lucide-react";
+import type { RunningGame } from "../data";
+import { InstanceIcon } from "./InstanceIcon";
 import { PixelAvatar } from "./PixelAvatar";
 import type { PageId } from "../types";
 
@@ -31,6 +32,7 @@ interface SidebarProps {
   accountTone: number;
   runningCount: number;
   runningLabel: string;
+  runningGame: RunningGame | null;
   onNavigate: (page: PageId) => void;
   onToggle: () => void;
 }
@@ -43,6 +45,7 @@ export function Sidebar({
   accountTone,
   runningCount,
   runningLabel,
+  runningGame,
   onNavigate,
   onToggle,
 }: SidebarProps) {
@@ -63,7 +66,8 @@ export function Sidebar({
 
     const width = collapsed ? 76 : 188;
     const navPad = collapsed ? 17 : 12;
-    const brandPad = collapsed ? 14 : 7;
+    // 折叠态靠 justify-content 居中品牌图标，左边距必须归零，否则会偏右。
+    const brandPad = collapsed ? 0 : 7;
 
     if (firstRun.current) {
       firstRun.current = false;
@@ -119,22 +123,24 @@ export function Sidebar({
     <aside className={`sidebar${collapsed ? " is-collapsed" : ""}`} ref={rootRef}>
       <div className="brand" ref={brandRef}>
         <span className="brand-mark">
-          <McVersionIcon size={24} />
+          <img src="/glimmer-icon.png" alt="" width={40} height={40} />
         </span>
         <span className="brand-text" data-label>
-          <strong>Turf</strong>
+          <strong>Glimmer</strong>
           <span>Launcher</span>
         </span>
       </div>
 
       <nav className="nav">
-        {NAV.map(({ id, label, Icon }) => (
+        {NAV.map(({ id, label, Icon }, index) => (
           <button
             key={id}
             type="button"
             className={`nav-item${page === id ? " active" : ""}`}
             onClick={() => onNavigate(id)}
-            title={label}
+            title={`${label}（Alt+${index + 1}）`}
+            aria-keyshortcuts={`Alt+${index + 1}`}
+            aria-current={page === id ? "page" : undefined}
           >
             <Icon size={18} />
             <span className="nav-label" data-label>
@@ -150,14 +156,28 @@ export function Sidebar({
           ref={runningRef}
           className={`running-entry${runningCount > 0 ? "" : " is-hidden"}`}
           title={`运行中 ${runningCount} 个 · ${runningLabel}`}
+          aria-label={`运行中 ${runningCount} 个 · ${runningLabel}`}
           onClick={() => onNavigate("running")}
         >
-          <Activity size={16} />
+          {runningGame && (
+            <span className="running-icon" aria-hidden="true">
+              <InstanceIcon
+                size={26}
+                version={runningGame.versionId}
+                iconUrl={runningGame.iconUrl}
+                loader={runningGame.loaderName ?? runningGame.loader}
+              />
+              {runningCount > 1 ? (
+                <span className="running-count">{runningCount}</span>
+              ) : (
+                <span className="running-dot" />
+              )}
+            </span>
+          )}
           <span className="running-text">
             <strong>运行中</strong>
             <span>{runningLabel}</span>
           </span>
-          <span className="running-count">{runningCount}</span>
         </button>
 
         <button

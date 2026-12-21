@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -66,6 +66,9 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
   const [javaBusy, setJavaBusy] = useState(false);
   const [javaProgress, setJavaProgress] = useState<JavaInstallProgress | null>(null);
   const desktop = isDesktop();
+  const settingsRef = useRef<LauncherSettings | null>(null);
+  const confirmedSettingsRef = useRef<LauncherSettings | null>(null);
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     if (!desktop) return;
@@ -75,6 +78,8 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
       .getSettings()
       .then((value) => {
         if (!alive) return;
+        settingsRef.current = value;
+        confirmedSettingsRef.current = value;
         setSettings(value);
         setArgsDraft(value.javaArgs);
       })
@@ -113,19 +118,37 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
     };
   }, [desktop]);
 
-  const persist = useCallback(
-    async (patch: Partial<LauncherSettings>, silent = false) => {
-      if (!settings) return;
+  // 与设置页相同：连续修改排队保存，失败回滚到后端最后确认的配置。
+  const persist = (patch: Partial<LauncherSettings>, silent = false): Promise<boolean> => {
+    const base = settingsRef.current;
+    if (!base) return Promise.resolve(false);
+    const next = { ...base, ...patch };
+    settingsRef.current = next;
+    setSettings(next);
+
+    const run = saveQueueRef.current.then(async () => {
       try {
-        const saved = await downloadApi.saveSettings({ ...settings, ...patch });
-        setSettings(saved);
+        const saved = await downloadApi.saveSettings(next);
+        confirmedSettingsRef.current = saved;
+        if (settingsRef.current === next) {
+          settingsRef.current = saved;
+          setSettings(saved);
+        }
         if (!silent) onToast("设置已保存");
+        return true;
       } catch (error) {
+        if (settingsRef.current === next) {
+          const rollback = confirmedSettingsRef.current ?? base;
+          settingsRef.current = rollback;
+          setSettings(rollback);
+        }
         onToast(error instanceof Error ? error.message : String(error));
+        return false;
       }
-    },
-    [settings, onToast]
-  );
+    });
+    saveQueueRef.current = run.then(() => undefined);
+    return run;
+  };
 
   const scan = async (deep: boolean) => {
     if (!desktop) {
@@ -163,8 +186,9 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
     try {
       const entry = await downloadApi.probeJava(picked);
       setEntries((prev) => [entry, ...prev.filter((item) => item.path !== entry.path)]);
-      await persist({ javaPath: entry.path }, true);
-      onToast(`已添加 Java ${entry.version}`);
+      if (await persist({ javaPath: entry.path }, true)) {
+        onToast(`已添加 Java ${entry.version}`);
+      }
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error));
     }
@@ -186,9 +210,10 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
     try {
       const entry = await downloadApi.installJava(javaFeature);
       setEntries((prev) => [entry, ...prev.filter((item) => item.path !== entry.path)]);
-      await persist({ javaPath: entry.path }, true);
-      onToast(`Java ${entry.version} 安装完成`);
-      setJavaOpen(false);
+      if (await persist({ javaPath: entry.path }, true)) {
+        onToast(`Java ${entry.version} 安装完成`);
+        setJavaOpen(false);
+      }
     } catch (error) {
       onToast(error instanceof Error ? error.message : String(error));
     } finally {
@@ -205,6 +230,13 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
   const autoValue = autoMemory(memory);
   const memoryMode: MemoryMode = settings?.memoryAuto === false ? "custom" : "auto";
   const memoryValue = memoryDraft ?? settings?.memoryMb ?? 4096;
+
+  const commitMemoryDraft = () => {
+    const draft = memoryDraft;
+    setMemoryDraft(null);
+    if (draft === null || draft === confirmedSettingsRef.current?.memoryMb) return;
+    void persist({ memoryMb: draft });
+  };
 
   const total = memory?.totalMb ?? 0;
   const systemUsed = memory ? Math.max(memory.totalMb - memory.availableMb, 0) : 0;
@@ -369,12 +401,16 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
             value={memoryValue}
             disabled={memoryMode === "auto"}
             onChange={(event) => setMemoryDraft(Number(event.target.value))}
-            onPointerUp={() => {
-              if (memoryDraft !== null && memoryDraft !== settings?.memoryMb) {
-                void persist({ memoryMb: memoryDraft });
+            onPointerUp={commitMemoryDraft}
+            onKeyUp={(event) => {
+              if (
+                event.key.startsWith("Arrow") ||
+                ["Home", "End", "PageUp", "PageDown"].includes(event.key)
+              ) {
+                commitMemoryDraft();
               }
-              setMemoryDraft(null);
             }}
+            onBlur={commitMemoryDraft}
             aria-label="游戏内存分配"
           />
           <span className="java-slider-value">{gib(allocated)}</span>

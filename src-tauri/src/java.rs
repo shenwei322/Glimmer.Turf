@@ -30,6 +30,30 @@ pub struct JavaEntry {
     pub valid: bool,
 }
 
+/// 启动时只需要一次 Java 扫描：`probe` 要拉起 java 进程，重复扫描会明显拖慢启动。
+pub fn scan_cached() -> Vec<JavaInfo> {
+    let cache = SCAN_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some(list) = cache
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    {
+        return list;
+    }
+    let list = scan();
+    *cache.lock().unwrap_or_else(|error| error.into_inner()) = Some(list.clone());
+    list
+}
+
+pub fn invalidate() {
+    if let Some(cache) = SCAN_CACHE.get() {
+        *cache.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+static SCAN_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<JavaInfo>>>> =
+    std::sync::OnceLock::new();
+
 pub fn scan() -> Vec<JavaInfo> {
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
@@ -95,7 +119,7 @@ pub fn entries(deep: bool) -> Vec<JavaEntry> {
 
 /// 首选用户指定的 java，其次挑选满足最低版本且版本号最小的一份，避免用过高版本跑老版本。
 pub fn pick(configured: &str, required: u32) -> Result<JavaInfo, String> {
-    decide(configured, required, &scan()).map(|(info, _)| info)
+    decide(configured, required, &scan_cached()).map(|(info, _)| info)
 }
 
 /// Java 选择是一条决策链，而不是一次排序：设置里指定的路径优先级最高，其次才是
@@ -147,6 +171,17 @@ pub fn required_major(json: &Value, version_id: &str) -> u32 {
         .and_then(Value::as_u64)
         .map(|value| value as u32)
         .unwrap_or_else(|| infer_major(version_id))
+}
+
+/// `install_java` 能安装的 Adoptium Temurin 功能版本，必须与命令里的白名单一致。
+const INSTALL_FEATURES: [u32; 5] = [8, 11, 17, 21, 25];
+
+/// 按版本要求的 Java 主版本，选择可由 `install_java` 安装的最小 Temurin JRE。
+/// 例如 1.17 要求 Java 16，实际安装可用的 Java 17；要求高于 25 时没有可安装项。
+pub fn recommended_feature(required: u32) -> Option<u32> {
+    INSTALL_FEATURES
+        .into_iter()
+        .find(|feature| *feature >= required)
 }
 
 /// 老版本 JSON 不写 `javaVersion`。按 Mojang 的运行时切换点推断，快照按新版本处理。
@@ -254,6 +289,19 @@ fn candidates(deep: bool) -> Vec<PathBuf> {
             let root = PathBuf::from(base).join(child);
             for entry in read_dirs(&root) {
                 list.push(entry.join("bin").join("java.exe"));
+            }
+        }
+    }
+
+    // 启动器自己安装的 Temurin：<APPDATA>/com.turf.launcher/java/temurin-*/jdk-*/bin/java.exe
+    // 目录名与 tauri.conf.json 的 identifier 一致；`install_java` 就落在这里。
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let root = PathBuf::from(appdata)
+            .join("com.turf.launcher")
+            .join("java");
+        for entry in read_dirs(&root) {
+            for jdk in read_dirs(&entry) {
+                list.push(jdk.join("bin").join("java.exe"));
             }
         }
     }
@@ -395,5 +443,16 @@ mod tests {
     fn decide_rejects_configured_path_that_is_not_executable() {
         let error = decide("Z:/missing/java.exe", 17, &[]).expect_err("should fail");
         assert!(error.contains("指定的 Java 无法执行"), "{error}");
+    }
+
+    #[test]
+    fn recommended_feature_rounds_up_to_installable_runtime() {
+        assert_eq!(recommended_feature(8), Some(8));
+        assert_eq!(recommended_feature(11), Some(11));
+        assert_eq!(recommended_feature(16), Some(17));
+        assert_eq!(recommended_feature(17), Some(17));
+        assert_eq!(recommended_feature(21), Some(21));
+        assert_eq!(recommended_feature(25), Some(25));
+        assert_eq!(recommended_feature(26), None);
     }
 }

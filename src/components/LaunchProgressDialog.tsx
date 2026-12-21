@@ -9,6 +9,7 @@ interface LaunchProgressDialogProps {
   status: string;
   percent: number;
   onCancel: () => void;
+  cancellable?: boolean;
 }
 
 /// 启动进度弹窗：按 activeStep 逐个显示完成，避免多个步骤同一帧全部打勾。
@@ -19,6 +20,7 @@ export function LaunchProgressDialog({
   status,
   percent,
   onCancel,
+  cancellable = true,
 }: LaunchProgressDialogProps) {
   const [displayStep, setDisplayStep] = useState(activeStep);
 
@@ -46,6 +48,7 @@ export function LaunchProgressDialog({
       onClose={onCancel}
       width={520}
       className="launch-progress-modal"
+      closable={cancellable}
     >
       <div className="launch-progress-dialog">
         <div className="launch-progress-steps">
@@ -75,8 +78,8 @@ export function LaunchProgressDialog({
         </div>
 
         <div className="launch-progress-actions">
-          <span>正在启动…</span>
-          <button type="button" className="btn" onClick={onCancel}>
+          <span>{cancellable ? "正在启动…" : "游戏已启动，正在进入…"}</span>
+          <button type="button" className="btn" onClick={onCancel} disabled={!cancellable}>
             取消
           </button>
         </div>

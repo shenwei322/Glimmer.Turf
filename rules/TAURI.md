@@ -1,18 +1,18 @@
 # 桌面壳规则（Tauri 2 / Rust）
 
-适用于 `src-tauri/`。当前桌面壳只负责窗口外观与窗口按钮，没有自定义 command、没有 HTTP 客户端、没有插件。
+适用于 `src-tauri/`。桌面壳同时承载窗口外观与同进程 Rust 业务层（下载、加载器安装、账户、实例、启动、更新等）；模块入口见 `src-tauri/src/lib.rs` 与 `AGENTS.md`。
 
 ## 1 职责边界
 
 - `src-tauri/src/main.rs` 只调用 `turf_launcher_lib::run()`，不放逻辑。
 - `src-tauri/src/lib.rs` 放窗口初始化与平台适配；业务逻辑不写在这里。
 - 需要前端调用 Rust 时，用 `#[tauri::command]` + `invoke_handler`，参数与返回用 serde 类型；命令按领域拆模块，不堆进 `lib.rs`。
-- 桌面壳不承担下载、校验、启动 Java 的职责。接入这些能力前先写 ADR，明确放前端、放 Rust 还是独立进程。
+- 下载、校验、Java、启动、加载器与账户逻辑放在对应领域模块；命令层只做参数校验与状态转发，不把业务实现写进命令或前端。
 
 ## 2 权限（capability）
 
 - `src-tauri/capabilities/default.json` 是唯一授权入口，`windows` 限定为 `["main"]`。
-- 现有权限：`core:default`、`core:window:allow-start-dragging`、`allow-minimize`、`allow-toggle-maximize`、`allow-close`、`allow-is-maximized`。
+- 现有权限：`core:default`、`core:window:allow-start-dragging`、`allow-minimize`、`allow-toggle-maximize`、`allow-close`、`allow-is-maximized`、`dialog:allow-open`、`dialog:allow-save`，以及仅允许 HTTP/HTTPS 地址的 `opener:allow-open-url`。
 - 新增窗口 API 或插件时，必须加**精确到方法**的 permission，并说明哪个前端调用点需要它。
 - 禁止改成 `core:all`、`core:window:default` 之类的宽泛集合；禁止为了省事把 `windows` 改成通配。
 - capability 变更属于需要审查的改动：在交付说明里单列"权限变化"。
@@ -27,7 +27,7 @@
 
 ## 4 窗口
 
-- 主窗口：`label: main`、1200×800、最小 900×620、居中、可缩放、`decorations: false`、`shadow: true`、`backgroundColor: #f7f8fa`。改动尺寸或装饰前确认页面在 900×620 下不溢出。
+- 主窗口以 `src-tauri/tauri.conf.json` 为准：`label: main`、1080×720、最小 860×560、居中、可缩放、`decorations: false`、`shadow: true`、`backgroundColor: #f7f8fa`。改动尺寸或装饰前确认页面在最小尺寸下不溢出。
 - 无边框窗口的拖拽区是顶部 40px（`.titlebar` 的 `data-tauri-drag-region`）。新增可拖拽区域必须同时确认不吞掉按钮点击。
 - 窗口按钮只调 `@tauri-apps/api/window`：`minimize`、`toggleMaximize`、`close`、`isMaximized`、`onResized`。不要自造 IPC 通道。
 - 前端用 `"__TAURI_INTERNALS__" in window` 判断运行环境；浏览器预览时 `TitleBar` 返回 `null`。新增仅桌面可用的 UI 必须做同样的降级，避免 `npm run dev` 白屏。
@@ -44,8 +44,8 @@
 ## 6 Rust 依赖与工具链
 
 - `edition = "2021"`、`rust-version = "1.77.2"`。不要擅自升 edition、改 `rust-version`、或把 `tauri` 升到下一个大版本。
-- 当前依赖只有 `tauri`（`features = []`）、`serde`、`serde_json`、`tauri-build`。新增 crate 前说明用途、许可证、体积与替代方案。
-- 不引入第二个异步运行时，不在壳层引入数据库或下载库；这些属于后续架构决策。
+- 直接依赖以 `src-tauri/Cargo.toml` 为准（Tauri 插件、reqwest、tokio、serde、sha1/sha2、zip、winreg 等）；`embed-resource` 是构建依赖，已由 `tauri-winres` 传递引入，用于把项目清单同时写入主程序与测试目标。新增 crate 前说明用途、许可证、体积与替代方案。
+- 不引入第二个异步运行时或数据库；改变下载/启动架构前先写 ADR。
 - 改完运行：
 
 ```bash
@@ -59,8 +59,8 @@ cargo check
 ## 7 构建与产物
 
 ```bash
-npm run tauri dev
-npm run tauri build
+npm run tauri -- dev
+npm run tauri -- build
 ```
 
 - `beforeDevCommand` 为空、`devUrl` 固定 `http://localhost:5173`；改端口要同时改 `vite.config.ts`（或加 `server.port`）与 `tauri.conf.json`，否则窗口白屏。
@@ -71,9 +71,9 @@ npm run tauri build
 
 ## 8 标识与发布
 
-- `productName: Turf Launcher`、`identifier: com.turf.launcher`、`version: 0.1.0` 属于发布标识。
+- `productName: Glimmer`、`identifier: com.turf.launcher`、`version: 0.2.3` 属于发布标识，实际值以 `tauri.conf.json` 与 `Cargo.toml` 为准。
 - 改 `identifier` 或 `productName` 会导致安装目录、升级路径、用户数据位置变化，属于破坏性变更：先写 ADR，再改，并在说明中给出迁移影响。
-- 当前没有接入 updater、签名、公证、自动更新。不得在文档或 UI 中声称支持。
+- 自动更新实现见 `src-tauri/src/update.rs`；发布签名、公证与商店分发不得在未验证时声称支持。
 
 ## 9 验证
 

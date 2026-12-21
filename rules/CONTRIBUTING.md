@@ -98,8 +98,12 @@ npm run build
 ```bash
 cd src-tauri
 cargo fmt --check
-cargo check
+cargo check --lib --tests --locked
+cargo test --lib --locked
+cargo test --test architecture --locked
 ```
+
+同一组命令由 `.github/workflows/ci.yml` 在 `windows-latest` 上执行；前端 lint/build 也在 CI 内。
 
 改动窗口行为后，还要在真实窗口里验证：`npm run tauri -- dev`。仅浏览器预览覆盖不到窗口 API、拖拽区、DWM 圆角。
 

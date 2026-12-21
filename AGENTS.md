@@ -28,7 +28,7 @@
 
 ## 1 项目概览
 
-Turf Launcher — Minecraft 启动器的桌面界面原型。白色主题、无边框窗口、侧栏折叠，主要动效由 GSAP 驱动。
+Turf Launcher（桌面产品名 Glimmer）— 带真实下载、加载器安装、账户与启动能力的 Minecraft 桌面启动器。白色主题、无边框窗口、侧栏折叠，主要动效由 GSAP 驱动。
 
 | 层 | 技术 | 目录 |
 |---|---|---|
@@ -40,9 +40,10 @@ Turf Launcher — Minecraft 启动器的桌面界面原型。白色主题、无�
 | 下载与启动 | Rust（reqwest / tokio / std::process） | `src-tauri/src/download.rs`、`launch.rs`、`java.rs`、`loader.rs`、`account.rs`、`instance.rs` |
 | 数据 | 少量原型文案 | `src/data.ts` |
 
-- 没有业务后端、HTTP API、数据库、插件系统、i18n 框架、React Router、状态库、UI 组件库、CI。
+- 没有独立业务后端、HTTP API、数据库、插件系统、i18n 框架、React Router、状态库、UI 组件库。
 - 包管理器是 **npm**（`package-lock.json`）；不要用 pnpm / yarn，不要加 workspace。
 - 仓库已初始化 git（`main`），提交规则生效。
+- CI 位于 `.github/workflows/ci.yml`，在 `windows-latest` 上执行前端 lint/build 与 Rust fmt/check/test。
 - 下载、SHA1 校验、Java 扫描、启动、加载器安装、账户与实例扫描已接入真实实现（见 `docs/decisions/ADR-002-下载与启动真实实现.md`）；`src/data.ts` 只剩首页启动步骤文案与部分设置项是原型值。
 
 ---
@@ -165,7 +166,7 @@ hash 路由，无 React Router。新增页面同步五处：
 
 ### 5.5 Tauri
 
-- 窗口：`main`、1200×800、最小 900×620、`decorations: false`、拖拽区为顶部 40px。
+- 窗口：`main`、1080×720、最小 860×560、`decorations: false`、拖拽区为顶部 40px；以 `src-tauri/tauri.conf.json` 为准。
 - 前端用 `"__TAURI_INTERNALS__" in window` 判断环境；浏览器预览时 `TitleBar` 返回 `null`。
 - 新增窗口 API 必须在 `src-tauri/capabilities/default.json` 加**精确** permission；不得放宽为 `core:all`。
 - `security.csp` 当前为 `null`；引入任何远程资源前先配置 CSP 并验证 dev + build 产物。
@@ -188,12 +189,12 @@ hash 路由，无 React Router。新增页面同步五处：
 - **颜色方案冲突**：`index.html` 声明 `<meta name="color-scheme" content="dark">`，`index.css` 却是 `color-scheme: light`。原生控件（滚动条、range、输入框）观感不一致，统一前不要按单一来源推断主题。
 - **无 `strict`**：`npm run build` 的 `tsc -b` 只按现有选项检查，不要以为开了严格模式。
 - **import 扩展名不统一**：`main.tsx` 带 `.tsx`，其余不带；改文件时跟随该文件现状，不批量统一。
-- **`Sidebar.tsx` 第 3 行**把 lucide-react 与 `./GrassBlock` 两条 import 写在同一行，属既有瑕疵；不要为此整文件重排，改到该行时顺手拆开即可。
-- **capability 白名单**：`windows` 为 `main` 与 `download-queue`；权限为 `core:default`、`core:window:allow-start-dragging` / `minimize` / `toggle-maximize` / `close` / `is-maximized`、`dialog:allow-open`。新增 API 未授权时表现为运行时报 "not allowed"，不是代码写错。
+- **capability 白名单**：`windows` 只有 `main`；权限为 `core:default`、`core:window:allow-start-dragging` / `minimize` / `toggle-maximize` / `close` / `is-maximized`、`dialog:allow-open` / `allow-save`，以及仅允许 HTTP/HTTPS 的 `opener:allow-open-url`。新增 API 未授权时表现为运行时报 "not allowed"，不是代码写错。
 - **Tauri dev 不自动起前端**：`tauri.conf.json` 的 `beforeDevCommand` 为空，`npm run tauri -- dev` 不会启动 Vite；需先在另一个终端 `npm run dev`，否则窗口等不到 `devUrl`。`devUrl` 固定 `http://localhost:5173`，被占用时 Vite 自动换端口同样白屏；先释放端口或固定 `server.port`。
 - **DWM 圆角**：仅 Windows 11 生效，Win10 无效果属预期，不加降级分支。
-- **无 CI**：`package.json` 没有 test 脚本，不要写 `npm test`；验证是 lint、build、`cargo test --lib` 与真实窗口检查。需要网络与真实游戏目录的 Rust 测试标记为 `#[ignore]`，用 `cargo test --lib <name> -- --ignored` 手动跑。
+- **CI 边界**：`.github/workflows/ci.yml` 在 `windows-latest` 执行 `npm ci`、`npm run lint`、`npm run build`、`cargo fmt --check`、`cargo check --lib --tests --locked`、`cargo test --lib --locked`、`cargo test --test architecture --locked`。CI 不启动真实窗口或游戏；`package.json` 没有 test 脚本，不要写 `npm test`。需要网络与真实游戏目录的 Rust 测试标记为 `#[ignore]`，用 `cargo test --lib <name> -- --ignored` 手动跑。
 - **中文注释显示**：`pages.css` 等文件是 UTF-8 无 BOM；部分终端按 ANSI 显示为乱码，不要据此转码或改文件编码。
+- **PowerShell 批量改源码会毁中文**：`Get-Content` / `Set-Content` 在 PS 5.1 下按系统 ANSI（简体中文为 GBK）读写，UTF-8 无 BOM 的 `.tsx` / `.css` 会被整篇写成乱码并丢字（实测 `DownloadTasks.tsx` 35 处中文与部分引号被吃掉，`tsc` 直接报语法错）。批量替换、批量缩进改用 `[System.IO.File]::ReadAllText` / `WriteAllLines` + `New-Object System.Text.UTF8Encoding($false)`，或直接用编辑工具逐处改。
 
 ---
 

@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import gsap from "gsap";
-import { Check, ChevronsUpDown, Megaphone, Play } from "lucide-react";
+import { Check, ChevronsUpDown, Download, Megaphone, Play } from "lucide-react";
 import { LaunchProgressDialog } from "../components/LaunchProgressDialog";
-import { McVersionIcon } from "../components/McVersionIcon";
+import { LaunchJavaDialog, type LaunchJavaIssue } from "../components/LaunchJavaDialog";
+import { InstanceIcon } from "../components/InstanceIcon";
 import { Modal } from "../components/Modal";
 import { PixelAvatar } from "../components/PixelAvatar";
 import { Select } from "../components/Select";
 import { loaderLabel, type Account, type Loader } from "../data";
+import type { PageId } from "../types";
 import {
   downloadApi,
   isDesktop,
@@ -17,12 +19,14 @@ import {
   type GameStage,
   type GameStatus,
   type InstalledVersion,
+  type JavaEntry,
   type LauncherSettings,
 } from "../lib/download";
 
 interface HomePageProps {
   onToast: (message: string) => void;
   onLaunched: (versionId: string, loader: Loader, status: GameStatus) => void;
+  onNavigate: (page: PageId) => void;
   accounts: Account[];
   activeAccountId: string;
   onSelectAccount: (id: string) => void;
@@ -33,9 +37,27 @@ interface Entry {
   loader: Loader;
   note: string;
   date: string;
+  iconUrl: string | null;
 }
 
 const keyOf = (id: string, loader: string) => `${id}:${loader}`;
+const LAST_VERSION_KEY = "turf.home.lastVersion";
+
+function readLastVersion() {
+  try {
+    return window.localStorage.getItem(LAST_VERSION_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberLastVersion(value: string) {
+  try {
+    window.localStorage.setItem(LAST_VERSION_KEY, value);
+  } catch {
+    // 本地存储不可用时只保留当前页面会话内的选择。
+  }
+}
 
 function formatDate(modified: number) {
   if (!modified) return "本地已安装";
@@ -47,15 +69,18 @@ function formatDate(modified: number) {
 export function HomePage({
   onToast,
   onLaunched,
+  onNavigate,
   accounts,
   activeAccountId,
   onSelectAccount,
 }: HomePageProps) {
   const [entries, setEntries] = useState<Entry[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
   const [selected, setSelected] = useState("");
   const [accountOpen, setAccountOpen] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const [launchCommitted, setLaunchCommitted] = useState(false);
   const [stage, setStage] = useState<GameStage | null>(null);
   const [launchStep, setLaunchStep] = useState(0);
   const [progress, setProgress] = useState(0);
@@ -70,10 +95,12 @@ export function HomePage({
   const [failure, setFailure] = useState<{ title: string; message: string; log: string[] } | null>(
     null
   );
+  const [javaIssue, setJavaIssue] = useState<LaunchJavaIssue | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const toastRef = useRef(onToast);
   const launchAbort = useRef(false);
+  const launchCommittedRef = useRef(false);
 
   useLayoutEffect(() => {
     toastRef.current = onToast;
@@ -116,12 +143,19 @@ export function HomePage({
           loader: toLoader(version.loader),
           note: "本地",
           date: formatDate(version.modified),
+          iconUrl: version.iconUrl ?? null,
         }));
         setEntries(list);
-        setSelected(list.length ? keyOf(list[0].id, list[0].loader) : "");
+        const stored = readLastVersion();
+        const preferred = list.find((entry) => keyOf(entry.id, entry.loader) === stored) ?? list[0];
+        setSelected(preferred ? keyOf(preferred.id, preferred.loader) : "");
+        setLoaded(true);
       })
       .catch((error) => {
-        if (alive) toastRef.current(error instanceof Error ? error.message : String(error));
+        if (alive) {
+          toastRef.current(error instanceof Error ? error.message : String(error));
+          setLoaded(true);
+        }
       });
 
     return () => {
@@ -205,6 +239,7 @@ export function HomePage({
   }, [launching]);
 
   const cancelLaunch = () => {
+    if (launchCommittedRef.current) return;
     launchAbort.current = true;
     setLaunching(false);
     setChecking(false);
@@ -217,6 +252,7 @@ export function HomePage({
 
   const waitRepair = async (versionId: string) => {
     for (let round = 0; round < 1500; round += 1) {
+      if (launchAbort.current) return false;
       const tasks = await downloadApi.listTasks();
       const task = tasks.find(
         (entry) => entry.versionId === versionId && entry.instanceId === versionId
@@ -225,7 +261,7 @@ export function HomePage({
         const pct = task.totalBytes ? (task.doneBytes / task.totalBytes) * 100 : 0;
         setRepairPct(pct);
         setRepairNote(task.message);
-        if (task.phase === "done") return;
+        if (task.phase === "done") return true;
         if (task.phase === "error") throw new Error(task.error || "文件补全失败");
       }
       await new Promise((resolve) => setTimeout(resolve, 400));
@@ -242,6 +278,8 @@ export function HomePage({
     }
 
     setLaunching(true);
+    setLaunchCommitted(false);
+    launchCommittedRef.current = false;
     launchAbort.current = false;
     setLaunchStep(0);
     const startedAt = Date.now();
@@ -255,6 +293,10 @@ export function HomePage({
     try {
       let report = await downloadApi.preflight(current.id);
       setChecking(false);
+      if (launchAbort.current) {
+        setLaunching(false);
+        return;
+      }
 
       let missing = report.items.filter((item) => item.status === "missing");
 
@@ -264,10 +306,18 @@ export function HomePage({
         setRepairPct(0);
         setRepairNote("正在准备补全");
         await downloadApi.repairVersion(current.id);
-        await waitRepair(current.id);
+        const repaired = await waitRepair(current.id);
         setRepairing(false);
+        if (!repaired || launchAbort.current) {
+          setLaunching(false);
+          return;
+        }
         report = await downloadApi.preflight(current.id);
         missing = report.items.filter((item) => item.status === "missing");
+        if (launchAbort.current) {
+          setLaunching(false);
+          return;
+        }
       }
 
       if (!report.canLaunch) {
@@ -277,6 +327,19 @@ export function HomePage({
         setRepairing(false);
         setProgress(0);
         setStatus("");
+        setLaunchStep(0);
+        if (blocker?.id === "java") {
+          const environment = await downloadApi.launchEnvironment(current.id).catch(() => null);
+          if (environment) {
+            setJavaIssue({
+              versionId: current.id,
+              requiredJava: environment.requiredJava,
+              recommendedFeature: environment.recommendedFeature,
+              message: environment.javaMessage || blocker.detail || "未找到可用的 Java 运行时",
+            });
+            return;
+          }
+        }
         setBlocked(
           blocker
             ? { label: blocker.label, detail: blocker.detail }
@@ -294,6 +357,8 @@ export function HomePage({
       setLaunchStep(4);
 
       const launched = await downloadApi.startGame(current.id);
+      launchCommittedRef.current = true;
+      setLaunchCommitted(true);
       setProgress(100);
       setStage({ versionId: current.id, stage: "ready", label: "游戏已启动", progress: 100, error: "" });
       setLaunchStep(8);
@@ -301,9 +366,19 @@ export function HomePage({
       if (wait > 0) await new Promise((resolve) => window.setTimeout(resolve, wait));
       if (launchAbort.current) return;
       setLaunching(false);
+      setLaunchCommitted(false);
+      launchCommittedRef.current = false;
       onLaunched(current.id, current.loader, launched);
     } catch (error) {
+      if (launchAbort.current) {
+        setLaunching(false);
+        setChecking(false);
+        setRepairing(false);
+        return;
+      }
       setLaunching(false);
+      setLaunchCommitted(false);
+      launchCommittedRef.current = false;
       setStage(null);
       setChecking(false);
       setRepairing(false);
@@ -311,9 +386,27 @@ export function HomePage({
       setStatus("");
       setLaunchStep(0);
       const message = error instanceof Error ? error.message : String(error);
-      const log = await downloadApi.launchLogTail(120).catch(() => [] as string[]);
+      const environment = await downloadApi.launchEnvironment(current.id).catch(() => null);
+      if (environment && (!environment.javaOk || /检查\s*Java失败/.test(message))) {
+        setJavaIssue({
+          versionId: current.id,
+          requiredJava: environment.requiredJava,
+          recommendedFeature: environment.recommendedFeature,
+          message:
+            environment.javaMessage || message.replace(/^检查\s*Java失败：/, "") || message,
+        });
+        return;
+      }
+      const log = await downloadApi.launchLogTail(120, current.id).catch(() => [] as string[]);
       setFailure({ title: "启动失败", message, log });
     }
+  };
+
+  const handleJavaRepaired = async (entry: JavaEntry) => {
+    setJavaIssue(null);
+    onToast(`Java ${entry.version} 安装完成，正在重新启动游戏`);
+    downloadApi.getSettings().then(setSettings).catch(() => undefined);
+    await handleLaunch();
   };
 
   const javaLabel = settings?.javaPath?.trim()
@@ -342,93 +435,98 @@ export function HomePage({
       <header className="page-head">
         <div>
           <h1 className="page-title">启动游戏</h1>
+          <p className="page-sub">选择实例并启动游戏</p>
         </div>
       </header>
 
       <div className="home-top">
-        <div className="home-side">
-          <section className="account-card">
-            <div className="notice-account-wrap">
-              <button
-                type="button"
-                className={`notice-account${accountOpen ? " open" : ""}`}
-                onClick={() => setAccountOpen((value) => !value)}
-                aria-expanded={accountOpen}
-                aria-haspopup="listbox"
-              >
-                <span className="notice-avatar">
-                  <PixelAvatar tone={activeAccount?.tone ?? 0} size={28} />
-                </span>
-                <span className="notice-account-main">
-                  <strong>{activeAccount?.name ?? "Player"}</strong>
-                  <span>{activeAccount?.type ?? "离线账户"}</span>
-                </span>
-                <ChevronsUpDown size={14} className="notice-account-icon" />
-              </button>
+        <section className="card account-card">
+          <div className="notice-account-wrap">
+            <button
+              type="button"
+              className={`notice-account${accountOpen ? " open" : ""}`}
+              onClick={() => setAccountOpen((value) => !value)}
+              aria-expanded={accountOpen}
+              aria-haspopup="listbox"
+            >
+              <span className="notice-avatar">
+                <PixelAvatar tone={activeAccount?.tone ?? 0} size={28} />
+              </span>
+              <span className="notice-account-main">
+                <strong>{activeAccount?.name ?? "Player"}</strong>
+                <span>{activeAccount?.type ?? "离线账户"}</span>
+              </span>
+              <ChevronsUpDown size={14} className="notice-account-icon" />
+            </button>
 
-              {accountOpen && (
-                <div className="notice-accounts" role="listbox" aria-label="切换账户">
-                  {accounts.map((account) => (
-                    <button
-                      key={account.id}
-                      type="button"
-                      role="option"
-                      aria-selected={account.id === activeAccountId}
-                      className={`notice-account-item${
-                        account.id === activeAccountId ? " on" : ""
-                      }`}
-                      onClick={() => {
-                        setAccountOpen(false);
-                        if (account.id !== activeAccountId) onSelectAccount(account.id);
-                      }}
-                    >
-                      <PixelAvatar tone={account.tone} size={22} />
-                      <span>{account.name}</span>
-                      {account.id === activeAccountId && <Check size={13} />}
-                    </button>
-                  ))}
-                  {accounts.length === 0 && (
-                    <span className="notice-account-empty">暂无账户</span>
-                  )}
-                </div>
-              )}
-            </div>
-          </section>
-
-          <section className="notice-card">
-            <div className="notice-head">
-              <Megaphone size={13} />
-              公告
-            </div>
-            {notices.length > 0 ? (
-              <div className="notice-list">
-                {notices.map((notice) => (
-                  <div className="notice-item" key={notice.id}>
-                    <span className="notice-date">
-                      {notice.pinned ? "置顶" : formatDate(notice.createdAt)}
-                    </span>
-                    <span className="notice-text" title={notice.content || notice.title}>
-                      {notice.title}
-                    </span>
-                  </div>
+            {accountOpen && (
+              <div className="notice-accounts" role="listbox" aria-label="切换账户">
+                {accounts.map((account) => (
+                  <button
+                    key={account.id}
+                    type="button"
+                    role="option"
+                    aria-selected={account.id === activeAccountId}
+                    className={`notice-account-item${
+                      account.id === activeAccountId ? " on" : ""
+                    }`}
+                    onClick={() => {
+                      setAccountOpen(false);
+                      if (account.id !== activeAccountId) onSelectAccount(account.id);
+                    }}
+                  >
+                    <PixelAvatar tone={account.tone} size={22} />
+                    <span>{account.name}</span>
+                    {account.id === activeAccountId && <Check size={13} />}
+                  </button>
                 ))}
+                {accounts.length === 0 && (
+                  <span className="notice-account-empty">暂无账户</span>
+                )}
               </div>
-            ) : (
-              <p className="notice-empty">暂无公告</p>
             )}
-          </section>
-        </div>
+          </div>
+        </section>
+
+        <section className="card notice-card">
+          <div className="notice-head">
+            <Megaphone size={13} />
+            公告
+          </div>
+          {notices.length > 0 ? (
+            <div className="notice-list">
+              {notices.map((notice) => (
+                <div className="notice-item" key={notice.id}>
+                  <span className="notice-date">
+                    {notice.pinned ? "置顶" : formatDate(notice.createdAt)}
+                  </span>
+                  <span className="notice-text" title={notice.content || notice.title}>
+                    {notice.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="notice-empty">暂无公告</p>
+          )}
+        </section>
       </div>
 
       <div className="launch-bar card">
         <div className="launch-left">
-          <McVersionIcon size={46} version={selected} />
+          <InstanceIcon
+            size={56}
+            version={selected}
+            iconUrl={current?.iconUrl}
+            loader={current?.loader}
+          />
           <div className="launch-version">
             <Select
               value={selected}
               options={options}
               onChange={(value) => {
                 setSelected(value);
+                rememberLastVersion(value);
                 setBlocked(null);
               }}
               ariaLabel="选择版本"
@@ -479,15 +577,26 @@ export function HomePage({
           )}
         </div>
 
-        <button
-          type="button"
-          className="btn primary launch-btn"
-          disabled={launching || !current}
-          onClick={handleLaunch}
-        >
-          <Play size={14} fill="currentColor" />
-          {launching ? "启动中" : "启动游戏"}
-        </button>
+        {loaded && entries.length === 0 ? (
+          <button
+            type="button"
+            className="btn primary launch-btn"
+            onClick={() => onNavigate("download")}
+          >
+            <Download size={14} />
+            前往下载中心
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn primary launch-btn"
+            disabled={launching || !current}
+            onClick={handleLaunch}
+          >
+            <Play size={14} fill="currentColor" />
+            {launching ? "启动中" : "启动游戏"}
+          </button>
+        )}
       </div>
 
       <LaunchProgressDialog
@@ -497,6 +606,7 @@ export function HomePage({
         status={launchStatus}
         percent={launchPercent}
         onCancel={cancelLaunch}
+        cancellable={!launchCommitted}
       />
 
       <Modal
@@ -539,6 +649,12 @@ export function HomePage({
           </>
         )}
       </Modal>
+
+      <LaunchJavaDialog
+        issue={javaIssue}
+        onClose={() => setJavaIssue(null)}
+        onRepaired={handleJavaRepaired}
+      />
     </div>
   );
 }

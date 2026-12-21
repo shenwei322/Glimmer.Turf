@@ -24,10 +24,10 @@
 
 以下事实决定规则边界，改任何一条都要先走 ADR（`docs/decisions/`）：
 
-- 只有一个前端进程：`src/`（React 19 + Vite 8），无业务后端，无 HTTP API，数据来自 `src/data.ts` 的假数据。
-- 桌面壳是 `src-tauri/`（Tauri 2），当前只做窗口装饰与 DWM 圆角，没有自定义 command。
+- 前端是 `src/`（React 19 + Vite 8）单页桌面界面；没有独立业务后端或 HTTP API，真实能力经 Tauri command 进入同进程 Rust 层。
+- 桌面壳是 `src-tauri/`（Tauri 2），承担窗口装饰、DWM 圆角，以及下载、加载器安装、账户、实例与启动等 Rust 实现；模块边界见 `AGENTS.md` 与 `rules/TAURI.md`。
 - 包管理器是 npm（`package-lock.json`），不是 pnpm / yarn，也不是 workspace。
 - 样式是手写 CSS（`src/index.css` + `src/styles/pages.css`），没有 Tailwind、CSS-in-JS、UI 组件库。
 - 路由是 hash + `useState`，没有 React Router。
-- 仓库当前没有初始化 git；一旦纳入版本库，提交规则立即生效。
-- 产品定位是界面原型：未接入下载、校验、Java 拉起、登录。不得把模拟流程写成已实现能力。
+- 仓库已初始化 git，默认分支 `main`；提交、验证与 CI 规则立即生效，CI 定义在 `.github/workflows/ci.yml`。
+- 下载、校验、Java 扫描与安装、启动、加载器安装、离线/微软/第三方账户与实例管理已接入真实实现；实际能力与限制以 `README.md` 为准，不得把未实现能力写成已支持，也不得再把已实现部分写成原型模拟。

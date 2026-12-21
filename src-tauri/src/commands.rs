@@ -4,6 +4,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{
     account::{self, AccountInfo, AccountList, AccountStore, DeviceCode},
+    analysis,
     curseforge::{self, CurseForgeDetail, CurseForgeFile, CurseForgeHit},
     download::{self, InstalledVersion, ManifestView, TaskProgress},
     instance::{self, InstanceOverview, InstanceResources},
@@ -13,7 +14,7 @@ use crate::{
     mirror::{self, Mirror, MirrorProbe},
     modpack, preflight,
     settings::{self, Settings},
-    system::{self, MemoryInfo},
+    system::{self, MemoryInfo, SystemInfo},
     translate, AppState,
 };
 
@@ -23,6 +24,22 @@ fn settings_of(state: &State<'_, AppState>) -> Settings {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+fn ensure_instance_idle(
+    state: &State<'_, AppState>,
+    version_id: &str,
+    action: &str,
+) -> Result<(), String> {
+    if launch::status(&state.game)
+        .iter()
+        .any(|game| game.version_id == version_id)
+    {
+        return Err(format!(
+            "实例 {version_id} 正在运行，请先结束游戏再{action}"
+        ));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -127,12 +144,12 @@ pub fn pause_download(
 }
 
 #[tauri::command]
-pub fn resume_download(
+pub async fn resume_download(
     app: AppHandle,
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<(), String> {
-    download::resume(&app, state.inner(), &task_id)
+    download::resume(&app, state.inner(), &task_id).await
 }
 
 #[tauri::command]
@@ -268,6 +285,16 @@ pub fn system_memory() -> MemoryInfo {
 }
 
 #[tauri::command]
+pub fn system_info() -> SystemInfo {
+    system::info()
+}
+
+#[tauri::command]
+pub fn disk_space(path: String) -> Option<system::DiskSpace> {
+    system::disk_space(PathBuf::from(path).as_path())
+}
+
+#[tauri::command]
 pub fn open_url(url: String) -> Result<(), String> {
     system::open_url(&url)
 }
@@ -279,14 +306,61 @@ pub fn preflight(
     version_id: String,
 ) -> Result<preflight::PreflightReport, String> {
     let settings = settings_of(&state);
+    let game_dir = PathBuf::from(&settings.game_dir);
+    let effective = settings.effective(&instance::override_of(&game_dir, &version_id));
     let account = account::active(&accounts_of(&state));
     Ok(preflight::check(
-        &settings,
+        &effective,
         &version_id,
         !account.username.trim().is_empty(),
         &account.server,
         Some(&app),
     ))
+}
+
+/// 启动失败后的 Java 环境诊断。与 `start_game` 使用同一份 Effective 设置与版本要求，
+/// 返回可由 `install_java` 安装的最小 Temurin 功能版本，前端据此弹出「一键安装 Java」。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchEnvironment {
+    pub version_id: String,
+    pub required_java: u32,
+    pub recommended_feature: Option<u32>,
+    pub java_ok: bool,
+    pub java_message: String,
+    pub java_path: String,
+}
+
+#[tauri::command]
+pub fn launch_environment(state: State<'_, AppState>, version_id: String) -> LaunchEnvironment {
+    let settings = settings_of(&state);
+    let game_dir = PathBuf::from(&settings.game_dir);
+    let effective = settings.effective(&instance::override_of(&game_dir, &version_id));
+    let manifest = crate::version::manifest::read(&game_dir, &version_id);
+    let required_java = match &manifest {
+        Ok(found) => java::required_major(&found.json, &version_id),
+        Err(_) => java::required_major(&serde_json::Value::Null, &version_id),
+    };
+    let (java_ok, java_message) = if manifest.is_ok() {
+        match java::pick(&effective.java_path, required_java) {
+            Ok(info) => (
+                true,
+                format!("Java {} · {} 已就绪", info.major, info.version),
+            ),
+            Err(message) => (false, message),
+        }
+    } else {
+        // 版本文件本身无法解析时 `start_game` 会停在解析阶段，不能把问题归因到 Java。
+        (true, String::new())
+    };
+    LaunchEnvironment {
+        version_id,
+        required_java,
+        recommended_feature: java::recommended_feature(required_java),
+        java_ok,
+        java_message,
+        java_path: effective.java_path,
+    }
 }
 
 #[tauri::command]
@@ -304,21 +378,11 @@ pub async fn start_game(
     state: State<'_, AppState>,
     version_id: String,
 ) -> Result<GameStatus, String> {
+    ensure_instance_idle(&state, &version_id, "启动")?;
     let settings = settings_of(&state);
     let http = state.http.clone();
     let accounts = state.accounts.clone();
-    let account = tauri::async_runtime::spawn_blocking(move || {
-        let mut store = accounts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        tauri::async_runtime::block_on(account::ensure_active(&http, &mut store)).map(|account| {
-            *accounts.lock().unwrap_or_else(|error| error.into_inner()) = store;
-            account
-        })
-    })
-    .await
-    .map_err(|error| format!("准备账户失败：{error}"))??;
+    let account = account::ensure_active_live(&http, &accounts).await?;
     let status = launch::launch(&app, &state.game, &settings, &account, &version_id)?;
     let _ = app.emit("game://status", &status);
     Ok(status)
@@ -358,24 +422,25 @@ pub fn add_offline_account(
     state: State<'_, AppState>,
     username: String,
 ) -> Result<AccountInfo, String> {
-    let mut store = accounts_of(&state);
-    let info = account::add_offline(&mut store, &username)?;
-    *state
+    let mut store = state
         .accounts
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = store;
-    Ok(info)
+        .unwrap_or_else(|error| error.into_inner());
+    account::add_offline(&mut store, &username)
+}
+
+#[tauri::command]
+pub fn offline_uuid(username: String) -> String {
+    account::offline_uuid(username.trim())
 }
 
 #[tauri::command]
 pub fn select_account(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let mut store = accounts_of(&state);
-    account::select(&mut store, &id)?;
-    *state
+    let mut store = state
         .accounts
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = store;
-    Ok(())
+        .unwrap_or_else(|error| error.into_inner());
+    account::select(&mut store, &id)
 }
 
 #[tauri::command]
@@ -385,24 +450,20 @@ pub fn update_account(
     username: Option<String>,
     uuid: Option<String>,
 ) -> Result<AccountInfo, String> {
-    let mut store = accounts_of(&state);
-    let info = account::update(&mut store, &id, username.as_deref(), uuid.as_deref())?;
-    *state
+    let mut store = state
         .accounts
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = store;
-    Ok(info)
+        .unwrap_or_else(|error| error.into_inner());
+    account::update(&mut store, &id, username.as_deref(), uuid.as_deref())
 }
 
 #[tauri::command]
 pub fn remove_account(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let mut store = accounts_of(&state);
-    account::remove(&mut store, &id)?;
-    *state
+    let mut store = state
         .accounts
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = store;
-    Ok(())
+        .unwrap_or_else(|error| error.into_inner());
+    account::remove(&mut store, &id)
 }
 
 #[tauri::command]
@@ -412,23 +473,12 @@ pub async fn add_authlib_account(
     username: String,
     password: String,
 ) -> Result<AccountInfo, String> {
-    let http = state.http.clone();
-    let accounts = state.accounts.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut store = accounts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        tauri::async_runtime::block_on(account::add_authlib(
-            &mut store, &http, &server, &username, &password,
-        ))
-        .map(|info| {
-            *accounts.lock().unwrap_or_else(|error| error.into_inner()) = store;
-            info
-        })
-    })
-    .await
-    .map_err(|error| format!("第三方登录失败：{error}"))?
+    let record = account::authenticate_authlib(&state.http, &server, &username, &password).await?;
+    let mut store = state
+        .accounts
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    account::merge_authlib(&mut store, record)
 }
 
 #[tauri::command]
@@ -441,13 +491,12 @@ pub async fn finish_microsoft_login(
     state: State<'_, AppState>,
     device: DeviceCode,
 ) -> Result<AccountInfo, String> {
-    let mut store = accounts_of(&state);
-    let info = account::add_device_account(&mut store, &state.http, &device).await?;
-    *state
+    let record = account::finish_device_account(&state.http, &device).await?;
+    let mut store = state
         .accounts
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = store;
-    Ok(info)
+        .unwrap_or_else(|error| error.into_inner());
+    account::merge_device_account(&mut store, record)
 }
 
 #[tauri::command]
@@ -464,6 +513,31 @@ pub fn instance_resources(state: State<'_, AppState>, version_id: String) -> Ins
 }
 
 #[tauri::command]
+pub fn set_resource_icon(
+    state: State<'_, AppState>,
+    version_id: String,
+    file_name: String,
+    icon_url: Option<String>,
+) -> Result<(), String> {
+    let game_dir = PathBuf::from(settings_of(&state).game_dir);
+    instance::set_resource_icon(&game_dir, &version_id, &file_name, icon_url.as_deref())
+}
+
+#[tauri::command]
+pub fn resource_install_dir(
+    state: State<'_, AppState>,
+    version_id: String,
+    kind: String,
+) -> Result<String, String> {
+    let dir = instance::resource_dir(
+        &PathBuf::from(settings_of(&state).game_dir),
+        &version_id,
+        &kind,
+    )?;
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub fn set_resource_enabled(path: String, enabled: bool) -> Result<String, String> {
     instance::set_enabled(&path, enabled)
 }
@@ -475,7 +549,50 @@ pub fn delete_resource(path: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn delete_instance(state: State<'_, AppState>, version_id: String) -> Result<(), String> {
+    ensure_instance_idle(&state, &version_id, "删除")?;
     instance::delete_instance(&PathBuf::from(settings_of(&state).game_dir), &version_id)
+}
+
+#[tauri::command]
+pub fn rename_instance(
+    state: State<'_, AppState>,
+    version_id: String,
+    new_name: String,
+) -> Result<String, String> {
+    ensure_instance_idle(&state, &version_id, "重命名")?;
+    instance::rename_instance(
+        &PathBuf::from(settings_of(&state).game_dir),
+        &version_id,
+        &new_name,
+    )
+}
+
+#[tauri::command]
+pub fn duplicate_instance(
+    state: State<'_, AppState>,
+    version_id: String,
+    new_name: String,
+) -> Result<String, String> {
+    ensure_instance_idle(&state, &version_id, "复制")?;
+    instance::duplicate_instance(
+        &PathBuf::from(settings_of(&state).game_dir),
+        &version_id,
+        &new_name,
+    )
+}
+
+#[tauri::command]
+pub fn export_instance(
+    state: State<'_, AppState>,
+    version_id: String,
+    dest: String,
+) -> Result<instance::ExportReport, String> {
+    ensure_instance_idle(&state, &version_id, "导出")?;
+    instance::export_instance(
+        &PathBuf::from(settings_of(&state).game_dir),
+        &version_id,
+        &PathBuf::from(dest),
+    )
 }
 
 #[tauri::command]
@@ -484,15 +601,44 @@ pub fn open_path(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn read_instance_log(state: State<'_, AppState>, name: String) -> Result<Vec<String>, String> {
-    instance::read_log(&PathBuf::from(settings_of(&state).game_dir), &name)
+pub fn read_instance_log(
+    state: State<'_, AppState>,
+    name: String,
+    version_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let game_dir = PathBuf::from(settings_of(&state).game_dir);
+    // 隔离实例的日志在 versions/<id>/logs，未隔离/未指定时退回全局目录。
+    let root = version_id
+        .as_deref()
+        .and_then(|id| instance::game_root(&game_dir, id))
+        .unwrap_or(game_dir);
+    instance::read_log(&root, &name)
 }
 
 #[tauri::command]
-pub fn launch_log_tail(state: State<'_, AppState>, limit: usize) -> Result<Vec<String>, String> {
-    let path = PathBuf::from(settings_of(&state).game_dir)
-        .join("logs")
-        .join("turf-launcher.log");
+pub fn analyze_instance_log(
+    state: State<'_, AppState>,
+    version_id: String,
+) -> Result<analysis::LogAnalysis, String> {
+    let game_dir = PathBuf::from(settings_of(&state).game_dir);
+    analysis::analyze(&game_dir, &version_id)
+}
+
+#[tauri::command]
+pub fn launch_log_tail(
+    state: State<'_, AppState>,
+    limit: usize,
+    version_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    let game_dir = PathBuf::from(settings_of(&state).game_dir);
+    let path = match version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(id) => launch::log_path(&game_dir, id),
+        None => game_dir.join("logs").join("turf-launcher.log"),
+    };
     // 游戏输出可能夹带非 UTF-8 字节，read_to_string 会整体失败，这里按有损解码处理。
     let bytes = std::fs::read(&path).map_err(|error| format!("读取启动日志失败：{error}"))?;
     let text = String::from_utf8_lossy(&bytes);
@@ -535,6 +681,11 @@ pub async fn translate_query(state: State<'_, AppState>, text: String) -> Result
 #[tauri::command]
 pub fn game_memory(_state: State<'_, AppState>, pid: u32) -> Option<u64> {
     instance::process_memory(pid)
+}
+
+#[tauri::command]
+pub fn game_process_stats(pid: u32) -> Option<instance::ProcessStats> {
+    instance::process_stats(pid)
 }
 
 #[tauri::command]
@@ -581,10 +732,11 @@ pub async fn install_loader(
 
 #[tauri::command]
 pub fn preview_modpack(
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     path: String,
 ) -> Result<modpack::PackPreview, String> {
-    let has_key = !settings_of(&state).curseforge_api_key.trim().is_empty();
+    // MCIM 镜像不要求 API Key，预览始终可用。
+    let has_key = true;
     modpack::preview(std::path::Path::new(&path), has_key)
 }
 
@@ -593,22 +745,64 @@ pub async fn import_modpack(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
-    base_version: String,
     instance_name: Option<String>,
+    icon_url: Option<String>,
 ) -> Result<modpack::ImportReport, String> {
     let settings = settings_of(&state);
     let http = state.http.clone();
+    // 任务表用 Arc 克隆而不是借用 State：借用会跨 await 持有 State<'_, _>，
+    // 生成的 future 过不了 command 的 Send + 'static 约束。
+    let tasks = state.tasks.clone();
     let report_app = app.clone();
     let report: download::ProgressSink = std::sync::Arc::new(move |progress| {
         let _ = report_app.emit("download://progress", progress);
     });
     modpack::import(
+        &app,
+        state.inner(),
         report,
         &http,
         &settings,
         std::path::Path::new(&path),
-        &base_version,
         instance_name.as_deref(),
+        icon_url.as_deref(),
+        &tasks,
+    )
+    .await
+}
+
+/// 从下载中心安装整合包：先下载文件，再按清单要求准备游戏版本与加载器。
+#[tauri::command]
+pub async fn install_modpack_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    file_name: String,
+    sha1: Option<String>,
+    size: Option<u64>,
+    instance_name: Option<String>,
+    icon_url: Option<String>,
+) -> Result<modpack::ImportReport, String> {
+    let settings = settings_of(&state);
+    let http = state.http.clone();
+    let tasks = state.tasks.clone();
+    let report_app = app.clone();
+    let report: download::ProgressSink = std::sync::Arc::new(move |progress| {
+        let _ = report_app.emit("download://progress", progress);
+    });
+    modpack::install_from_url(
+        &app,
+        state.inner(),
+        report,
+        &http,
+        &settings,
+        &url,
+        &file_name,
+        sha1.as_deref().unwrap_or_default(),
+        size.unwrap_or(0),
+        instance_name.as_deref(),
+        icon_url.as_deref(),
+        &tasks,
     )
     .await
 }
@@ -626,9 +820,6 @@ pub async fn search_curseforge(
 ) -> Result<Vec<CurseForgeHit>, String> {
     let settings = settings_of(&state);
     let key = settings.curseforge_api_key.trim().to_owned();
-    if key.is_empty() {
-        return Err("未配置 CurseForge API Key".to_owned());
-    }
     let http = state.http.clone();
     let (hits, _) = curseforge::search(
         &http,
@@ -675,11 +866,8 @@ pub async fn curseforge_files(
 }
 
 fn curseforge_key(state: &State<'_, AppState>) -> Result<String, String> {
-    let key = settings_of(state).curseforge_api_key.trim().to_owned();
-    if key.is_empty() {
-        return Err("未配置 CurseForge API Key".to_owned());
-    }
-    Ok(key)
+    // 空 key 时由 curseforge::get_json 直接走 MCIM 公共镜像。
+    Ok(settings_of(state).curseforge_api_key.trim().to_owned())
 }
 
 /// 走 Rust 侧直接调系统默认浏览器，避开前端 ACL scope 未命中时的静默失败。
@@ -1002,12 +1190,93 @@ fn extract_java_zip(
     find_java_exe(target).ok_or_else(|| "Java 压缩包中没有找到 bin/java.exe".to_owned())
 }
 
+/// 清华 TUNA 镜像上的 Temurin 归档路径；只接受纯文件名，避免把 API 返回的名字拼成越界路径。
+fn java_mirror_url(feature: u32, filename: &str) -> Option<String> {
+    let safe = filename.to_ascii_lowercase().ends_with(".zip")
+        && filename.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        });
+    safe.then(|| {
+        format!(
+            "https://mirrors.tuna.tsinghua.edu.cn/Adoptium/{feature}/jre/x64/windows/{filename}"
+        )
+    })
+}
+
+/// 下载一个候选源的归档到 `zip_path`，返回（下载字节数、总字节数、SHA256 十六进制）。
+/// 每 200ms 推送一次 `java://install` 进度；20 秒内连不上或 25 秒没有新数据就判定该源失败，
+/// 由调用方回退到下一个源。
+async fn download_java_archive(
+    app: &AppHandle,
+    client: &reqwest::Client,
+    url: &str,
+    zip_path: &std::path::Path,
+    fallback_size: u64,
+    progress_message: &str,
+) -> Result<(u64, u64, String), String> {
+    use futures_util::StreamExt;
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    let response = tokio::time::timeout(std::time::Duration::from_secs(20), client.get(url).send())
+        .await
+        .map_err(|_| "连接超时".to_owned())?
+        .map_err(|error| format!("请求失败：{error}"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status()));
+    }
+    let total = response.content_length().unwrap_or(fallback_size);
+    let mut stream = response.bytes_stream();
+    let mut file = tokio::fs::File::create(zip_path)
+        .await
+        .map_err(|error| format!("创建下载文件失败：{error}"))?;
+    let mut hasher = Sha256::new();
+    let started = std::time::Instant::now();
+    let mut last_emit = std::time::Instant::now();
+    let mut downloaded = 0u64;
+
+    loop {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(25), stream.next()).await;
+        let chunk = match next {
+            Err(_) => return Err("下载超时".to_owned()),
+            Ok(None) => break,
+            Ok(Some(Err(error))) => return Err(format!("下载中断：{error}")),
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| format!("写入安装包失败：{error}"))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+        if last_emit.elapsed().as_millis() >= 200 {
+            let speed = if started.elapsed().as_secs_f64() > 0.0 {
+                (downloaded as f64 / started.elapsed().as_secs_f64()) as u64
+            } else {
+                0
+            };
+            emit_java_progress(app, "download", downloaded, total, speed, progress_message);
+            last_emit = std::time::Instant::now();
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|error| format!("写入安装包失败：{error}"))?;
+    drop(file);
+    if downloaded == 0 {
+        return Err("下载内容为空".to_owned());
+    }
+    emit_java_progress(app, "download", downloaded, total, 0, progress_message);
+    let digest = hasher.finalize();
+    let digest_hex = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok((downloaded, total, digest_hex))
+}
+
 /// 从 Adoptium 选择并安装 Temurin JRE，安装目录固定在应用数据目录。
 #[tauri::command]
 pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, String> {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
     const ALLOWED: [u32; 5] = [8, 11, 17, 21, 25];
     if !ALLOWED.contains(&feature) {
         return Err(format!("不支持的 Java 版本：{feature}"));
@@ -1022,6 +1291,7 @@ pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, Str
     if let Some(existing) = find_java_exe(&root) {
         if let Some(info) = java::probe(&existing) {
             emit_java_progress(&app, "done", 1, 1, 0, "Java 已安装");
+            java::invalidate();
             return Ok(JavaEntry {
                 path: info.path,
                 version: info.version,
@@ -1034,6 +1304,7 @@ pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, Str
 
     let client = reqwest::Client::builder()
         .user_agent("TurfLauncher/0.2.3")
+        .connect_timeout(std::time::Duration::from_secs(10))
         .build()
         .map_err(|error| format!("创建下载客户端失败：{error}"))?;
     let api = format!(
@@ -1056,14 +1327,24 @@ pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, Str
         .as_array()
         .and_then(|items| items.first())
         .ok_or_else(|| format!("没有找到 Java {feature} 的 Windows x64 安装包"))?;
-    let link = first
-        .pointer("/binary/package/link")
+    let package = first.pointer("/binary/package");
+    let link = package
+        .and_then(|value| value.get("link"))
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "Java 安装包地址缺失".to_owned())?;
-    let size = first
-        .pointer("/binary/package/size")
+    let size = package
+        .and_then(|value| value.get("size"))
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
+    let filename = package
+        .and_then(|value| value.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|name| std::path::Path::new(name).file_name())
+        .map(|name| name.to_string_lossy().into_owned());
+    let checksum = package
+        .and_then(|value| value.get("checksum"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     let release = first
         .pointer("/release_name")
         .and_then(serde_json::Value::as_str)
@@ -1076,44 +1357,64 @@ pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, Str
     let zip_path = parent.join(format!("temurin-{feature}.zip"));
     let _ = std::fs::remove_file(&zip_path);
 
-    emit_java_progress(&app, "download", 0, size, 0, &format!("正在下载 {release}"));
-    let response = client
-        .get(link)
-        .send()
-        .await
-        .map_err(|error| format!("下载 Java 失败：{error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("下载 Java 失败：HTTP {}", response.status()));
+    let mut sources: Vec<(String, &str)> = Vec::new();
+    if let Some(mirror) = filename
+        .as_deref()
+        .and_then(|name| java_mirror_url(feature, name))
+    {
+        sources.push((mirror, "清华镜像"));
     }
-    let total = response.content_length().unwrap_or(size);
-    let mut stream = response.bytes_stream();
-    let mut file = tokio::fs::File::create(&zip_path)
-        .await
-        .map_err(|error| format!("创建 Java 下载文件失败：{error}"))?;
-    let started = std::time::Instant::now();
-    let mut last_emit = std::time::Instant::now();
-    let mut downloaded = 0u64;
+    // 官方 API 返回的 GitHub 直链作为兜底；镜像不可用或校验不通过时仍可完成安装。
+    sources.push((link.to_owned(), "官方源"));
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("下载 Java 中断：{error}"))?;
-        file.write_all(&chunk)
-            .await
-            .map_err(|error| format!("写入 Java 安装包失败：{error}"))?;
-        downloaded += chunk.len() as u64;
-        if last_emit.elapsed().as_millis() >= 200 {
-            let speed = if started.elapsed().as_secs_f64() > 0.0 {
-                (downloaded as f64 / started.elapsed().as_secs_f64()) as u64
-            } else {
-                0
-            };
-            emit_java_progress(&app, "download", downloaded, total, speed, "正在下载 Java");
-            last_emit = std::time::Instant::now();
+    let mut downloaded = 0u64;
+    let mut total = size;
+    let mut errors: Vec<String> = Vec::new();
+    let mut installed_archive = false;
+    for (url, label) in &sources {
+        emit_java_progress(
+            &app,
+            "download",
+            0,
+            size,
+            0,
+            &format!("正在从{label}下载 {release}"),
+        );
+        let progress_message = format!("正在从{label}下载 Java");
+        match download_java_archive(&app, &client, url, &zip_path, size, &progress_message).await {
+            Ok((bytes, content_total, digest)) => {
+                if let Some(expected) = checksum.as_deref() {
+                    if !digest.eq_ignore_ascii_case(expected) {
+                        let _ = std::fs::remove_file(&zip_path);
+                        errors.push(format!("{label}：安装包 SHA256 校验失败"));
+                        continue;
+                    }
+                }
+                downloaded = bytes;
+                total = if content_total > 0 {
+                    content_total
+                } else {
+                    size
+                };
+                installed_archive = true;
+                break;
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&zip_path);
+                errors.push(format!("{label}：{error}"));
+            }
         }
     }
-    file.flush()
-        .await
-        .map_err(|error| format!("写入 Java 安装包失败：{error}"))?;
-    drop(file);
+    if !installed_archive {
+        return Err(format!(
+            "下载 Java 失败：{}",
+            if errors.is_empty() {
+                "没有可用的下载源".to_owned()
+            } else {
+                errors.join("；")
+            }
+        ));
+    }
 
     emit_java_progress(&app, "install", downloaded, total, 0, "正在解压 Java");
     let zip_for_extract = zip_path.clone();
@@ -1126,6 +1427,7 @@ pub async fn install_java(app: AppHandle, feature: u32) -> Result<JavaEntry, Str
     let _ = std::fs::remove_file(&zip_path);
 
     let info = java::probe(&exe).ok_or_else(|| "安装后的 Java 无法执行".to_owned())?;
+    java::invalidate();
     emit_java_progress(&app, "done", downloaded, total, 0, "Java 安装完成");
     Ok(JavaEntry {
         path: info.path,

@@ -37,6 +37,7 @@
 - [ADR-047：启动可靠性、遥测门控与账户凭据加固](decisions/ADR-047-启动可靠性、遥测门控与账户凭据加固.md) — 自动内存统一由后端解析；进程监视线程记录退出码、广播异常退出并自动分析日志；遥测默认关闭且前后端门控；账户令牌 DPAPI 加密、旧明文迁移、refresh token 轮换即时落盘
 - [ADR-048：P2 阶段启动健壮性加固](decisions/ADR-048-P2阶段启动健壮性加固.md) — Java 短缓存与主动失效；引号感知 JVM 参数、GC 模板、官方 default-user-jvm 与日志配置；预检哈希/natives/账户就绪；日志轮转与有界尾部；旧隔离兼容；进程树终止并同步 Flint Core
 - [ADR-049：P3 阶段后端取消与进程树优雅收尾](decisions/ADR-049-P3阶段后端取消与进程树优雅收尾.md) — 补全取消调用后端 cancel；Windows 游戏进程加入独立 Job Object，先 WM_CLOSE 等待 2 秒再 TerminateJobObject/taskkill/直接终止回退，并同步 Flint Core
+- [ADR-050：P4 阶段发布前缺陷收口与实机验收](decisions/ADR-050-P4阶段发布前缺陷收口与实机验收.md) — 大文件分段跨度块对齐与防停滞；账户局部解密失败/损坏备份/原子写；启动中占位防并发；CurseForge SHA1 与长度校验；整合包取消优先；options.txt 与外部链接防护；installer SHA1；前端零警告与按需拆包；真实 Minecraft 26.3 启动/优雅停止/失败路径验收
 
 ## 结构与约定
 

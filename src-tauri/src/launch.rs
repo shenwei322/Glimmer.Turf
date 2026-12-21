@@ -18,6 +18,53 @@ use crate::{account::LaunchAccount, java, settings::Settings};
 mod args;
 mod pipeline;
 
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, process::Child, ptr};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    pub struct JobHandle(*mut c_void);
+
+    // Job 句柄只通过 Win32 原子调用操作，可在监视线程与停止命令间共享引用。
+    unsafe impl Send for JobHandle {}
+    unsafe impl Sync for JobHandle {}
+
+    impl JobHandle {
+        pub fn attach(child: &Child) -> Option<Self> {
+            unsafe {
+                let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
+                if job.is_null() {
+                    return None;
+                }
+                if AssignProcessToJobObject(job, child.as_raw_handle()) == 0 {
+                    CloseHandle(job as isize);
+                    return None;
+                }
+                Some(Self(job))
+            }
+        }
+
+        pub fn terminate(&self) -> bool {
+            unsafe { TerminateJobObject(self.0, 1) != 0 }
+        }
+    }
+
+    impl Drop for JobHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0 as isize);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameStatus {
@@ -57,6 +104,8 @@ struct GameControl {
 
 pub struct GameHandle {
     child: Mutex<Child>,
+    #[cfg(target_os = "windows")]
+    job: Option<win_job::JobHandle>,
     status: GameStatus,
     control: Mutex<GameControl>,
     wake: Condvar,
@@ -65,8 +114,12 @@ pub struct GameHandle {
 
 impl GameHandle {
     fn new(child: Child, status: GameStatus) -> Self {
+        #[cfg(target_os = "windows")]
+        let job = win_job::JobHandle::attach(&child);
         Self {
             child: Mutex::new(child),
+            #[cfg(target_os = "windows")]
+            job,
             status,
             control: Mutex::new(GameControl {
                 finished: None,
@@ -277,10 +330,56 @@ fn spawn(runtime: &str, args: &[String], game_root: &Path) -> Result<Child, Stri
         .spawn()
         .map_err(|error| format!("创建进程失败：{error}"))
 }
+#[cfg(target_os = "windows")]
+fn request_window_close(pid: u32) -> bool {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct EnumState {
+        pid: u32,
+        sent: bool,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(window: *mut c_void, pid: *mut u32) -> u32;
+        fn IsWindowVisible(window: *mut c_void) -> i32;
+        fn PostMessageW(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    unsafe extern "system" fn callback(window: *mut c_void, lparam: isize) -> i32 {
+        let state = &mut *(lparam as *mut EnumState);
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(window, &mut owner);
+        if owner == state.pid
+            && IsWindowVisible(window) != 0
+            && PostMessageW(window, 0x0010, 0, 0) != 0
+        {
+            state.sent = true;
+        }
+        1
+    }
+
+    let mut state = EnumState { pid, sent: false };
+    unsafe {
+        EnumWindows(callback, &mut state as *mut EnumState as isize);
+    }
+    state.sent
+}
+
 fn terminate_process_tree(handle: &GameHandle, pid: u32) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        if let Some(job) = &handle.job {
+            if job.terminate() {
+                return Ok(());
+            }
+        }
         let status = Command::new("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
@@ -314,6 +413,14 @@ pub fn stop(game: &GameState, pid: u32) -> Result<(), String> {
         return Err("游戏进程已经结束".to_owned());
     }
     handle.stop_requested.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "windows")]
+    if request_window_close(pid)
+        && handle
+            .wait_finished_timeout(Duration::from_secs(2))
+            .is_some()
+    {
+        return Ok(());
+    }
     let killed = terminate_process_tree(&handle, pid);
     if let Err(error) = killed {
         handle.stop_requested.store(false, Ordering::SeqCst);
@@ -785,6 +892,7 @@ mod tests {
                 started_at: 1,
             },
         );
+        assert!(handle.job.is_some(), "测试进程应成功加入 Job Object");
         terminate_process_tree(&handle, pid).expect("terminate tree");
         let status = handle
             .child

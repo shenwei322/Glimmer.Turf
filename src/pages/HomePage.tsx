@@ -260,6 +260,9 @@ export function HomePage({
   const cancelLaunch = () => {
     if (launchCommittedRef.current) return;
     launchAbort.current = true;
+    if (repairing && current) {
+      void downloadApi.cancel(current.id).catch(() => undefined);
+    }
     setLaunching(false);
     setChecking(false);
     setRepairing(false);

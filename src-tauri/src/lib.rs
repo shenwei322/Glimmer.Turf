@@ -20,7 +20,7 @@ mod update;
 mod version;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -137,6 +137,7 @@ pub struct AppState {
     pub cache: Arc<Mutex<Option<download::ManifestCache>>>,
     pub accounts: Arc<Mutex<account::AccountStore>>,
     pub game: launch::GameState,
+    pub launching: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AppState {
@@ -150,6 +151,7 @@ impl AppState {
             cache: Arc::new(Mutex::new(None)),
             accounts: Arc::new(Mutex::new(account::load())),
             game: Arc::new(Mutex::new(Vec::new())),
+            launching: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 }

@@ -612,12 +612,23 @@ pub fn read_log_tail(path: &Path, limit: usize) -> Result<Vec<String>, String> {
 /// 只补缺失的项，已存在的一律不动：玩家自己改过语言后再启动不该被改回去。
 fn ensure_chinese_language(game_root: &Path) -> Result<(), String> {
     let path = game_root.join("options.txt");
-    let text = fs::read_to_string(&path).unwrap_or_default();
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // 读不了（非 UTF-8、被占用）时保持原文件不动，不能把空文本写回去覆盖玩家设置。
+        Err(error) => {
+            eprintln!("[launch] 跳过 options.txt 语言补全：{error}");
+            return Ok(());
+        }
+    };
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     let has_lang = lines.iter().any(|line| line.starts_with("lang:"));
     let has_onboard = lines
         .iter()
         .any(|line| line.starts_with("onboardAccessibility:"));
+    if has_lang && has_onboard {
+        return Ok(());
+    }
 
     if !has_lang {
         lines.push("lang:zh_cn".to_owned());
@@ -626,8 +637,14 @@ fn ensure_chinese_language(game_root: &Path) -> Result<(), String> {
         lines.push("onboardAccessibility:false".to_owned());
     }
 
-    fs::write(&path, format!("{}\n", lines.join("\n")))
-        .map_err(|error| format!("写入 Minecraft 语言设置失败：{error}"))
+    let tmp = path.with_extension("txt.turf-tmp");
+    fs::write(&tmp, format!("{}\n", lines.join("\n")))
+        .map_err(|error| format!("写入 Minecraft 语言设置失败：{error}"))?;
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("替换 Minecraft 语言设置失败：{error}"));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -964,6 +981,29 @@ mod tests {
             read_log_tail(&path, 2).expect("tail"),
             vec!["new1".to_owned(), "new2".to_owned()]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_patch_preserves_unreadable_and_complete_options() {
+        let dir = std::env::temp_dir().join(format!("turf-options-guard-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("options.txt");
+
+        ensure_chinese_language(&dir).expect("create missing options");
+        let created = fs::read_to_string(&path).expect("read created");
+        assert!(created.contains("lang:zh_cn"));
+        assert!(created.contains("onboardAccessibility:false"));
+
+        let complete = "fov:0.5\nlang:en_us\nonboardAccessibility:true\n";
+        fs::write(&path, complete).expect("write complete options");
+        ensure_chinese_language(&dir).expect("complete options untouched");
+        assert_eq!(fs::read_to_string(&path).expect("read complete"), complete);
+
+        let invalid = [0xff_u8, 0xfe, 0x00, b'f', b'o', b'v'];
+        fs::write(&path, invalid).expect("write invalid options");
+        ensure_chinese_language(&dir).expect("unreadable options skipped");
+        assert_eq!(fs::read(&path).expect("read invalid"), invalid);
         let _ = fs::remove_dir_all(&dir);
     }
 }

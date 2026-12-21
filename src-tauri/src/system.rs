@@ -49,8 +49,9 @@ pub fn open_url(url: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
+        // 直接交给系统 URL 处理器，不经过 cmd.exe，避免查询串里的 & 被当作命令分隔符。
+        let mut command = Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
         command
     };
     #[cfg(target_os = "macos")]
@@ -300,4 +301,16 @@ pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     // 非 Windows 不引入新依赖去查 statvfs，交给前端把这项检查标成「未检测」。
     let _ = path;
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_url_rejects_non_http_schemes_without_spawning() {
+        assert!(open_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(open_url("javascript:alert(1)").is_err());
+        assert!(open_url("cmd /C calc").is_err());
+    }
 }

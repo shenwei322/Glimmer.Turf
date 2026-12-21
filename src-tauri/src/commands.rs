@@ -1,4 +1,8 @@
-use std::path::PathBuf;
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -31,6 +35,14 @@ fn ensure_instance_idle(
     version_id: &str,
     action: &str,
 ) -> Result<(), String> {
+    if state
+        .launching
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(version_id)
+    {
+        return Err(format!("实例 {version_id} 正在启动，请稍候再{action}"));
+    }
     if launch::status(&state.game)
         .iter()
         .any(|game| game.version_id == version_id)
@@ -40,6 +52,49 @@ fn ensure_instance_idle(
         ));
     }
     Ok(())
+}
+
+struct LaunchReservation {
+    launching: Arc<Mutex<HashSet<String>>>,
+    version_id: String,
+}
+
+impl Drop for LaunchReservation {
+    fn drop(&mut self) {
+        self.launching
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.version_id);
+    }
+}
+
+fn reserve_launch(
+    state: &State<'_, AppState>,
+    version_id: &str,
+) -> Result<LaunchReservation, String> {
+    try_reserve_launch(&state.game, &state.launching, version_id)
+}
+
+fn try_reserve_launch(
+    game: &launch::GameState,
+    launching: &Arc<Mutex<HashSet<String>>>,
+    version_id: &str,
+) -> Result<LaunchReservation, String> {
+    if launch::status(game)
+        .iter()
+        .any(|game| game.version_id == version_id)
+    {
+        return Err(format!("实例 {version_id} 正在运行，请先结束游戏"));
+    }
+    let mut active = launching.lock().unwrap_or_else(|error| error.into_inner());
+    if !active.insert(version_id.to_owned()) {
+        return Err(format!("实例 {version_id} 正在启动，请稍候"));
+    }
+    drop(active);
+    Ok(LaunchReservation {
+        launching: Arc::clone(launching),
+        version_id: version_id.to_owned(),
+    })
 }
 
 #[tauri::command]
@@ -386,7 +441,7 @@ pub async fn start_game(
     state: State<'_, AppState>,
     version_id: String,
 ) -> Result<GameStatus, String> {
-    ensure_instance_idle(&state, &version_id, "启动")?;
+    let _reservation = reserve_launch(&state, &version_id)?;
     let settings = settings_of(&state);
     let http = state.http.clone();
     let accounts = state.accounts.clone();
@@ -1453,5 +1508,16 @@ mod tests {
             launch_report_url(&settings).as_deref(),
             Some("https://example.test/api/stats/launch")
         );
+    }
+
+    #[test]
+    fn launch_reservation_blocks_same_instance_until_released() {
+        let game: launch::GameState = Arc::new(Mutex::new(Vec::new()));
+        let launching = Arc::new(Mutex::new(HashSet::new()));
+        let first = try_reserve_launch(&game, &launching, "1.20.1").expect("first reservation");
+        assert!(try_reserve_launch(&game, &launching, "1.20.1").is_err());
+        assert!(try_reserve_launch(&game, &launching, "1.21.1").is_ok());
+        drop(first);
+        assert!(try_reserve_launch(&game, &launching, "1.20.1").is_ok());
     }
 }

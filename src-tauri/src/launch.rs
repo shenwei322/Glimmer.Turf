@@ -1,6 +1,6 @@
 use std::{
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -277,6 +277,28 @@ fn spawn(runtime: &str, args: &[String], game_root: &Path) -> Result<Child, Stri
         .spawn()
         .map_err(|error| format!("创建进程失败：{error}"))
 }
+fn terminate_process_tree(handle: &GameHandle, pid: u32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status();
+        if matches!(status, Ok(result) if result.success()) {
+            return Ok(());
+        }
+    }
+    let mut child = handle
+        .child
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    child.kill().map_err(|error| error.to_string())
+}
+
 pub fn stop(game: &GameState, pid: u32) -> Result<(), String> {
     let handle = {
         let guard = game.lock().unwrap_or_else(|error| error.into_inner());
@@ -292,13 +314,7 @@ pub fn stop(game: &GameState, pid: u32) -> Result<(), String> {
         return Err("游戏进程已经结束".to_owned());
     }
     handle.stop_requested.store(true, Ordering::SeqCst);
-    let killed = {
-        let mut child = handle
-            .child
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        child.kill()
-    };
+    let killed = terminate_process_tree(&handle, pid);
     if let Err(error) = killed {
         handle.stop_requested.store(false, Ordering::SeqCst);
         return Err(format!("结束进程失败：{error}"));
@@ -411,10 +427,32 @@ fn monitor_process(
     }
 }
 
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_TAIL_MAX_BYTES: u64 = 1024 * 1024;
+
+fn rotate_log_if_needed(path: &Path, max_bytes: u64) -> Result<bool, String> {
+    let Ok(metadata) = fs::metadata(path) else {
+        return Ok(false);
+    };
+    if metadata.len() < max_bytes {
+        return Ok(false);
+    }
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    let backup = PathBuf::from(backup);
+    if backup.exists() {
+        fs::remove_file(&backup).map_err(|error| format!("清理旧日志备份失败：{error}"))?;
+    }
+    fs::rename(path, &backup).map_err(|error| format!("轮转启动日志失败：{error}"))?;
+    Ok(true)
+}
+
 fn game_log(game_dir: &Path) -> Result<PathBuf, String> {
     let dir = game_dir.join("logs");
     fs::create_dir_all(&dir).map_err(|error| format!("创建日志目录失败：{error}"))?;
     let path = dir.join("turf-launcher.log");
+    // 每次启动最多轮转一次；失败不阻断启动，继续追加当前文件。
+    let _ = rotate_log_if_needed(&path, LOG_ROTATE_BYTES);
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -434,9 +472,23 @@ pub fn log_path(game_dir: &Path, version_id: &str) -> PathBuf {
 
 /// 只取最后一次启动之后的日志尾部；游戏输出可能含非 UTF-8 字节，按有损解码处理。
 pub fn read_log_tail(path: &Path, limit: usize) -> Result<Vec<String>, String> {
-    let bytes = fs::read(path).map_err(|error| format!("读取启动日志失败：{error}"))?;
+    let mut file = fs::File::open(path).map_err(|error| format!("读取启动日志失败：{error}"))?;
+    let len = file
+        .metadata()
+        .map_err(|error| format!("读取启动日志失败：{error}"))?
+        .len();
+    let offset = len.saturating_sub(LOG_TAIL_MAX_BYTES);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| format!("读取启动日志失败：{error}"))?;
+    let mut bytes = Vec::with_capacity((len - offset) as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|error| format!("读取启动日志失败：{error}"))?;
     let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
+    let mut lines: Vec<&str> = text.lines().collect();
+    // 从文件中间开始读时第一行可能被截断，丢弃后仍按最后一次启动头截取。
+    if offset > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
     let begin = lines
         .iter()
         .rposition(|line| line.starts_with("===== 启动"))
@@ -715,6 +767,34 @@ mod tests {
         assert!(!exit_is_abnormal(exit_code, true, &monitor_error));
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn terminate_process_tree_ends_live_windows_process() {
+        let child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd");
+        let pid = child.id();
+        let handle = GameHandle::new(
+            child,
+            GameStatus {
+                version_id: "test".to_owned(),
+                pid,
+                started_at: 1,
+            },
+        );
+        terminate_process_tree(&handle, pid).expect("terminate tree");
+        let status = handle
+            .child
+            .lock()
+            .expect("child lock")
+            .wait()
+            .expect("reap child");
+        assert!(!status.success());
+    }
+
     #[test]
     fn startup_failure_message_contains_code_and_top_issue() {
         let exit = GameExit {
@@ -743,5 +823,39 @@ mod tests {
         assert!(message.contains("退出码 1"), "{message}");
         assert!(message.contains("内存不足"), "{message}");
         assert!(message.contains("调高内存上限"), "{message}");
+    }
+
+    #[test]
+    fn rotates_oversized_log_and_keeps_one_backup() {
+        let dir = std::env::temp_dir().join(format!("turf-rotate-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("turf-launcher.log");
+        fs::write(&path, vec![b'a'; 64]).expect("seed log");
+        assert!(rotate_log_if_needed(&path, 32).expect("rotate"));
+        assert!(!path.exists());
+        let backup = dir.join("turf-launcher.log.1");
+        assert_eq!(fs::metadata(&backup).expect("backup").len(), 64);
+        fs::write(&path, b"new").expect("write new log");
+        assert!(!rotate_log_if_needed(&path, 32).expect("small log stays"));
+        assert!(path.exists());
+        assert!(rotate_log_if_needed(&path, 2).expect("rotate again"));
+        assert_eq!(fs::read(&backup).expect("new backup"), b"new");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_tail_is_bounded_and_starts_at_last_session() {
+        let dir = std::env::temp_dir().join(format!("turf-tail-{}", now_ms()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("turf-launcher.log");
+        let mut text = String::from("old\n===== 启动 old =====\nold line\n");
+        text.push_str(&"x".repeat((LOG_TAIL_MAX_BYTES + 100) as usize));
+        text.push_str("\n===== 启动 new =====\nnew1\nnew2\n");
+        fs::write(&path, text).expect("write log");
+        assert_eq!(
+            read_log_tail(&path, 2).expect("tail"),
+            vec!["new1".to_owned(), "new2".to_owned()]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

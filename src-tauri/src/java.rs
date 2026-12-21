@@ -2,6 +2,7 @@ use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -30,18 +31,30 @@ pub struct JavaEntry {
     pub valid: bool,
 }
 
-/// 启动时只需要一次 Java 扫描：`probe` 要拉起 java 进程，重复扫描会明显拖慢启动。
+const SCAN_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct ScanCache {
+    at: Instant,
+    list: Vec<JavaInfo>,
+}
+
+/// 启动时复用短时缓存，避免同一轮预检与启动重复拉起 `java -version`；
+/// 超过 TTL 后自动重扫，外部安装或卸载 Java 无需重启启动器。
 pub fn scan_cached() -> Vec<JavaInfo> {
     let cache = SCAN_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Some(list) = cache
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
     {
-        return list;
+        let guard = cache.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.at.elapsed() < SCAN_CACHE_TTL {
+                return entry.list.clone();
+            }
+        }
     }
     let list = scan();
-    *cache.lock().unwrap_or_else(|error| error.into_inner()) = Some(list.clone());
+    *cache.lock().unwrap_or_else(|error| error.into_inner()) = Some(ScanCache {
+        at: Instant::now(),
+        list: list.clone(),
+    });
     list
 }
 
@@ -51,7 +64,7 @@ pub fn invalidate() {
     }
 }
 
-static SCAN_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<Vec<JavaInfo>>>> =
+static SCAN_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<ScanCache>>> =
     std::sync::OnceLock::new();
 
 pub fn scan() -> Vec<JavaInfo> {

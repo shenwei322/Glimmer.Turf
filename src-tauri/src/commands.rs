@@ -240,6 +240,7 @@ pub async fn detect_java(
 ) -> Result<Vec<JavaEntry>, String> {
     let configured = settings_of(&state).java_path;
     let deep = deep.unwrap_or(false);
+    java::invalidate();
     let mut list = tauri::async_runtime::spawn_blocking(move || java::entries(deep))
         .await
         .map_err(|error| format!("扫描 Java 失败：{error}"))?;
@@ -269,6 +270,7 @@ pub async fn detect_java(
 
 #[tauri::command]
 pub async fn probe_java(path: String) -> Result<JavaEntry, String> {
+    java::invalidate();
     let entry = tauri::async_runtime::spawn_blocking(move || java::probe_path(&path))
         .await
         .map_err(|error| format!("检测 Java 失败：{error}"))?;
@@ -313,11 +315,12 @@ pub fn preflight(
     let settings = settings_of(&state);
     let game_dir = PathBuf::from(&settings.game_dir);
     let effective = settings.runtime(&instance::override_of(&game_dir, &version_id));
-    let account = account::active(&accounts_of(&state));
+    let accounts = accounts_of(&state);
+    let account = account::active(&accounts);
     Ok(preflight::check(
         &effective,
         &version_id,
-        !account.username.trim().is_empty(),
+        account::launch_readiness(&accounts),
         &account.server,
         Some(&app),
     ))

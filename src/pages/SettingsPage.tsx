@@ -288,6 +288,7 @@ export function SettingsPage({ onToast, onBack, onNavigate }: SettingsPageProps)
         username: "Player",
         memoryMb: 4096,
         memoryAuto: true,
+        jvmGc: "auto",
         javaArgs: "",
         listMode: "paged",
         language: "zh",

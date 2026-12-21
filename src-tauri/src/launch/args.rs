@@ -8,7 +8,7 @@ use std::{collections::HashMap, path::Path};
 
 use serde_json::Value;
 
-use crate::{account::LaunchAccount, settings::Settings, version::patch::LaunchPatch};
+use crate::{account::LaunchAccount, settings::Settings, system, version::patch::LaunchPatch};
 
 /// 重复出现时只保留最后一次的标量开关。`-D` 与 `-X` 类按前缀识别，见 `flag_key`。
 const SINGLE_KEYS: &[&str] = &[
@@ -57,8 +57,6 @@ pub(crate) fn build(
     let memory = settings.memory_mb.max(512);
 
     let mut jvm: Vec<String> = vec![
-        "-XX:+UseG1GC".to_owned(),
-        "-XX:-UseAdaptiveSizePolicy".to_owned(),
         "-XX:-OmitStackTraceInFastThrow".to_owned(),
         "-Dfml.ignoreInvalidMinecraftCertificates=True".to_owned(),
         "-Dfml.ignorePatchDiscrepancies=True".to_owned(),
@@ -69,6 +67,25 @@ pub(crate) fn build(
         "-Dos.version=10.0".to_owned(),
         format!("-Xmx{memory}m"),
     ];
+    let default_user_jvm = json
+        .pointer("/arguments/default-user-jvm")
+        .and_then(Value::as_array);
+    let has_default_user_jvm = default_user_jvm.is_some_and(|entries| !entries.is_empty());
+    match settings.jvm_gc.as_str() {
+        "none" => {}
+        "g1gc" => push_g1_defaults(&mut jvm),
+        "zgc" => jvm.push("-XX:+UseZGC".to_owned()),
+        "zgc-generational" => {
+            jvm.push("-XX:+UseZGC".to_owned());
+            jvm.push("-XX:+ZGenerational".to_owned());
+        }
+        _ if has_default_user_jvm => {
+            if let Some(entries) = default_user_jvm {
+                push_ruled_entries(&mut jvm, entries);
+            }
+        }
+        _ => push_g1_defaults(&mut jvm),
+    }
 
     if natives_dir.is_dir() {
         jvm.push(format!("-Djava.library.path={}", natives_dir.display()));
@@ -80,26 +97,33 @@ pub(crate) fn build(
         jvm.push(authlib_param(&jar, &account.server)?);
     }
 
+    let logging_path = json
+        .pointer("/logging/client/file/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| {
+            assets_dir
+                .join("log_configs")
+                .join(id)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_default();
+    if let Some(argument) = json
+        .pointer("/logging/client/argument")
+        .and_then(Value::as_str)
+        .filter(|argument| !argument.trim().is_empty() && !logging_path.is_empty())
+    {
+        jvm.push(argument.to_owned());
+    }
+
     if let Some(list) = json.pointer("/arguments/jvm").and_then(Value::as_array) {
-        for entry in list {
-            match entry {
-                Value::String(text) => jvm.push(text.clone()),
-                Value::Object(_) => {
-                    if !rule_allows(entry.get("rules")) {
-                        continue;
-                    }
-                    if let Some(value) = entry.get("value") {
-                        push_strings(&mut jvm, value);
-                    }
-                }
-                _ => {}
-            }
-        }
+        push_ruled_entries(&mut jvm, list);
     }
 
     // 用户参数放最后：同样出现 `-Xmx` 时，后写入的那一份才生效。
-    for extra in settings.java_args.split_whitespace() {
-        jvm.push(extra.to_owned());
+    for extra in parse_java_args(&settings.java_args)? {
+        jvm.push(extra);
     }
 
     let mut args = dedupe(jvm);
@@ -174,6 +198,7 @@ pub(crate) fn build(
         ("${authlib_injector_param}", String::new()),
         ("${clientid}", String::new()),
         ("${auth_xuid}", String::new()),
+        ("${path}", logging_path),
     ];
 
     for arg in &mut args {
@@ -184,6 +209,89 @@ pub(crate) fn build(
         }
     }
 
+    Ok(args)
+}
+
+fn push_g1_defaults(target: &mut Vec<String>) {
+    target.push("-XX:+UseG1GC".to_owned());
+    target.push("-XX:-UseAdaptiveSizePolicy".to_owned());
+}
+
+fn push_ruled_entries(target: &mut Vec<String>, entries: &[Value]) {
+    for entry in entries {
+        match entry {
+            Value::String(text) => target.push(text.clone()),
+            Value::Object(_) => {
+                if !rule_allows(entry.get("rules")) {
+                    continue;
+                }
+                if let Some(value) = entry.get("value") {
+                    push_strings(target, value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 解析宿主填写的额外 JVM 参数：空白分隔，支持单/双引号与反斜杠转义；
+/// 反斜杠只有位于空白、引号或反斜杠前才作为转义，避免破坏 Windows 路径。
+fn parse_java_args(input: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(active) => {
+                if ch == active {
+                    quote = None;
+                } else if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some(next) if next == active || (active == '"' && next == '\\') => {
+                            current.push(chars.next().unwrap_or(next));
+                        }
+                        _ => current.push(ch),
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+            None if ch.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                started = true;
+            }
+            None if ch == '\\' => {
+                match chars.peek().copied() {
+                    Some(next)
+                        if next.is_whitespace() || next == '"' || next == '\'' || next == '\\' =>
+                    {
+                        current.push(chars.next().unwrap_or(next));
+                    }
+                    _ => current.push(ch),
+                }
+                started = true;
+            }
+            None => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("JVM 参数引号未闭合".to_owned());
+    }
+    if started {
+        args.push(current);
+    }
     Ok(args)
 }
 
@@ -360,6 +468,21 @@ fn rule_matches(rule: &Value) -> bool {
                 return false;
             }
         }
+        if let Some(range) = os.get("versionRange").and_then(Value::as_object) {
+            let Some(version) = system::os_version_number() else {
+                return false;
+            };
+            if let Some(min) = range.get("min").and_then(Value::as_str) {
+                if version_cmp(version, min) == std::cmp::Ordering::Less {
+                    return false;
+                }
+            }
+            if let Some(max) = range.get("max").and_then(Value::as_str) {
+                if version_cmp(version, max) != std::cmp::Ordering::Less {
+                    return false;
+                }
+            }
+        }
     }
 
     if let Some(features) = rule.get("features").and_then(Value::as_object) {
@@ -371,6 +494,19 @@ fn rule_matches(rule: &Value) -> bool {
     }
 
     true
+}
+
+fn version_cmp(current: (u32, u32, u32), limit: &str) -> std::cmp::Ordering {
+    let parts: Vec<u32> = limit
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0))
+        .collect();
+    let other = (
+        parts.first().copied().unwrap_or(0),
+        parts.get(1).copied().unwrap_or(0),
+        parts.get(2).copied().unwrap_or(0),
+    );
+    (current.0, current.1, current.2).cmp(&other)
 }
 
 fn push_strings(target: &mut Vec<String>, value: &Value) {
@@ -512,6 +648,94 @@ mod tests {
         let args = build(&patch, &patch.settings, &account).expect("args");
         assert!(args.iter().any(|arg| arg == "-Xmx8192m"));
         assert!(!args.iter().any(|arg| arg == "-Xmx4096m"));
+    }
+
+    #[test]
+    fn parse_java_args_keeps_quoted_and_windows_path_values() {
+        let parsed = parse_java_args(
+            r#"-Dfoo="bar baz" -Dpath='C:\Program Files\Java' -Dwin=C:\Games\MC -Dspace=a\ b"#,
+        )
+        .expect("parse");
+        assert_eq!(
+            parsed,
+            tokens(&[
+                "-Dfoo=bar baz",
+                r"-Dpath=C:\Program Files\Java",
+                r"-Dwin=C:\Games\MC",
+                "-Dspace=a b"
+            ])
+        );
+        assert!(parse_java_args("-Dfoo=\"unterminated").is_err());
+    }
+
+    #[test]
+    fn gc_modes_official_defaults_and_logging_argument() {
+        let json = serde_json::json!({
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {
+                "jvm": ["-Dmanifest=1"],
+                "default-user-jvm": [
+                    { "value": ["-XX:+UseZGC", "-XX:OfficialOnly=1"] }
+                ],
+                "game": []
+            },
+            "logging": {
+                "client": {
+                    "argument": "-Dlog4j.configurationFile=${path}",
+                    "file": { "id": "client-test.xml" }
+                }
+            }
+        });
+        let account = LaunchAccount {
+            username: "Player".to_owned(),
+            uuid: "0".repeat(32),
+            access_token: String::new(),
+            account_type: "离线账户".to_owned(),
+            server: String::new(),
+        };
+        let build_with = |gc: &str| {
+            let mut patch = fixture(json.clone(), "26.4.1", "26.4.1", false);
+            patch.settings.jvm_gc = gc.to_owned();
+            build(&patch, &patch.settings, &account).expect("args")
+        };
+
+        let automatic = build_with("auto");
+        assert!(automatic.iter().any(|arg| arg == "-XX:+UseZGC"));
+        assert!(automatic.iter().any(|arg| arg == "-XX:OfficialOnly=1"));
+        assert!(!automatic.iter().any(|arg| arg == "-XX:+UseG1GC"));
+        assert!(automatic.iter().any(|arg| {
+            arg.starts_with("-Dlog4j.configurationFile=")
+                && arg.contains("client-test.xml")
+                && !arg.contains("${path}")
+        }));
+
+        let g1 = build_with("g1gc");
+        assert!(g1.iter().any(|arg| arg == "-XX:+UseG1GC"));
+        assert!(!g1.iter().any(|arg| arg == "-XX:+UseZGC"));
+        assert!(!g1.iter().any(|arg| arg == "-XX:OfficialOnly=1"));
+
+        let zgc = build_with("zgc-generational");
+        assert!(zgc.iter().any(|arg| arg == "-XX:+UseZGC"));
+        assert!(zgc.iter().any(|arg| arg == "-XX:+ZGenerational"));
+        assert!(!zgc.iter().any(|arg| arg == "-XX:+UseG1GC"));
+
+        let none = build_with("none");
+        assert!(!none.iter().any(|arg| arg == "-XX:+UseG1GC"));
+        assert!(!none.iter().any(|arg| arg == "-XX:+UseZGC"));
+        assert!(!none.iter().any(|arg| arg == "-XX:OfficialOnly=1"));
+    }
+
+    #[test]
+    fn version_range_comparison_handles_major_minor_build() {
+        assert_eq!(
+            version_cmp((10, 0, 26300), "10.0.17134"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            version_cmp((10, 0, 17134), "10.0.17134"),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(version_cmp((6, 1, 7601), "10.0"), std::cmp::Ordering::Less);
     }
 
     #[test]

@@ -135,6 +135,43 @@ pub fn memory() -> MemoryInfo {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn os_version_number() -> Option<(u32, u32, u32)> {
+    #[repr(C)]
+    struct OsVersionInfo {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+    }
+
+    let mut info = OsVersionInfo {
+        size: std::mem::size_of::<OsVersionInfo>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        csd_version: [0; 128],
+    };
+    if unsafe { RtlGetVersion(&mut info) } == 0 {
+        Some((info.major, info.minor, info.build))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn os_version_number() -> Option<(u32, u32, u32)> {
+    None
+}
+
 /// 「关于」页展示的运行环境快照。
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]

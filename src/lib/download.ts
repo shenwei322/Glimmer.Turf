@@ -75,6 +75,7 @@ export interface LauncherSettings {
   telemetry: boolean;
   logLevel: LogLevel;
   memoryAuto: boolean;
+  jvmGc: "auto" | "g1gc" | "zgc" | "zgc-generational" | "none";
   javaArgs: string;
   proxyMode: ProxyMode;
   proxyUrl: string;

@@ -906,6 +906,20 @@ fn plan_active(store: &AccountStore) -> Result<ActivePlan, String> {
     })
 }
 
+/// 预检用的账户就绪判断，与 `ensure_active_live` 共用同一套计划逻辑，不发起网络请求。
+pub fn launch_readiness(store: &AccountStore) -> Result<String, String> {
+    match plan_active(store)? {
+        ActivePlan::Ready(account) => {
+            if account.username.trim().is_empty() {
+                Err("没有可用账户，请先在账户页添加".to_owned())
+            } else {
+                Ok(format!("{} 已就绪", account.account_type))
+            }
+        }
+        ActivePlan::Refresh { .. } => Ok("微软令牌将在启动时自动刷新".to_owned()),
+    }
+}
+
 /// 只更新指定账户的令牌与到期时间；网络等待期间新增、删除、改名或切换的其他账户都保留。
 fn merge_refreshed_tokens(
     store: &mut AccountStore,
@@ -1215,6 +1229,28 @@ mod tests {
         assert_eq!(store.accounts[0].access_token, "access-old");
         assert_eq!(store.accounts[0].info.expires_at, 123);
         assert!(!merge_refresh_token(&mut store, "missing", "ignored"));
+    }
+
+    #[test]
+    fn launch_readiness_matches_refresh_plan_without_network() {
+        let mut store = authlib_store("token");
+        assert!(launch_readiness(&store).unwrap().contains("已就绪"));
+        store.accounts[0].access_token.clear();
+        assert!(launch_readiness(&store).unwrap_err().contains("第三方账户"));
+
+        let mut store = AccountStore::default();
+        let mut microsoft = offline("Official");
+        microsoft.info.account_type = "微软账户".to_owned();
+        microsoft.info.expires_at = 0;
+        microsoft.access_token = "expired".to_owned();
+        microsoft.refresh_token.clear();
+        store.accounts = vec![microsoft];
+        store.active_id = store.accounts[0].info.id.clone();
+        assert!(launch_readiness(&store)
+            .unwrap_err()
+            .contains("微软登录已过期"));
+        store.accounts[0].refresh_token = "refresh".to_owned();
+        assert!(launch_readiness(&store).unwrap().contains("自动刷新"));
     }
 
     #[test]

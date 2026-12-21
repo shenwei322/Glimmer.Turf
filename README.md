@@ -120,14 +120,15 @@ cargo test --test architecture --locked
 ## 启动
 
 - 版本来源：扫描游戏目录 `versions/*/*.json`，与下载中心共用同一目录设置；游戏目录在实例页概览中显示。
-- Java：按 `JAVA_HOME`、`PATH`、常见 JDK 安装目录、官方启动器 `runtime`、启动器自装 Temurin 顺序扫描，读取 `javaVersion.majorVersion` 选满足要求的最低版本；也可在设置中手动指定。启动时若未找到可用 Java、指定路径失效或版本低于要求，首页与实例管理页会弹出「Java 运行环境未就绪」，显示诊断原因与所需/推荐版本；点「一键安装 Java N」自动下载安装对应的 Adoptium Temurin JRE（优先清华 TUNA 镜像、失败回退官方源，按 API 的 SHA256 校验），设为默认运行时、清除该实例失效的 Java 路径覆盖后自动重试启动。
-- 启动参数按版本 JSON 的 `arguments.jvm` / `arguments.game` 拼装（旧版走 `minecraftArguments`），替换账户、资源、classpath、natives 占位符；Windows 下用 `java.exe` 配合 `CREATE_NO_WINDOW` 启动，以便捕获 stdout/stderr 写入实例日志。
+- Java：按 `JAVA_HOME`、`PATH`、常见 JDK 安装目录、官方启动器 `runtime`、启动器自装 Temurin 顺序扫描，读取 `javaVersion.majorVersion` 选满足要求的最低版本；也可在设置中手动指定。自动选择使用 30 秒短缓存，重新扫描、手动检测或安装 Java 会立即失效缓存，外部安装/卸载无需重启启动器。启动时若未找到可用 Java、指定路径失效或版本低于要求，首页与实例管理页会弹出「Java 运行环境未就绪」，显示诊断原因与所需/推荐版本；点「一键安装 Java N」自动下载安装对应的 Adoptium Temurin JRE（优先清华 TUNA 镜像、失败回退官方源，按 API 的 SHA256 校验），设为默认运行时、清除该实例失效的 Java 路径覆盖后自动重试启动。
+- 启动参数按版本 JSON 的 `arguments.jvm` / `arguments.game` 拼装（旧版走 `minecraftArguments`），替换账户、资源、classpath、natives、日志配置占位符；Windows 下用 `java.exe` 配合 `CREATE_NO_WINDOW` 启动，以便捕获 stdout/stderr 写入实例日志。垃圾回收器可在「设置 → Java 运行时」选择：自动模式优先采用版本 JSON 的 `arguments.default-user-jvm`（含 OS 版本范围过滤），无官方建议时回退 G1GC；也可强制 G1GC、ZGC、分代 ZGC 或不注入 GC 参数。额外 JVM 参数按引号感知规则切分，支持单/双引号、空格值与 Windows 路径，未闭合引号会在启动前报错。
 - `inheritsFrom` 会递归合并父版本：库按 `name` 去重覆盖，`arguments` 追加，其余字段子版本优先；classpath 使用父版本的客户端 jar。
 - 账户来自本机账户配置：离线账户 UUID 由用户名按 Java OfflinePlayer 规则派生；微软账户走设备码授权，令牌到期前 5 分钟自动刷新。Windows 下 access/refresh token 使用当前用户 DPAPI 加密后写入 `accounts.json`，旧明文文件首次加载时自动迁移；OAuth 刷新返回轮换后的 refresh token 时先落盘再继续 Xbox/Minecraft 验证，后续步骤失败也不会丢失新令牌。刷新网络阶段不持有账户锁，返回后只更新目标账户；第三方 Yggdrasil 账户使用登录返回的 accessToken 与服务器地址启动，不走微软刷新。
-- 游戏输出写入 `versions/<实例>/logs/turf-launcher.log`，Minecraft 自身日志仍在 `versions/<实例>/logs/latest.log`。每个游戏进程有独立监视线程：启动后等待 1.5 秒确认进程仍存活，秒退会直接作为启动失败返回退出码与日志归因；运行期间退出会发出 `game://exited`，记录退出码并自动分析异常退出日志，界面显示异常原因、处理建议与会话日志尾部，正常退出只移除运行项。
-- 启动前检查、JVM 参数和界面展示共用后端的运行时内存解析：自动模式取可用物理内存的一半，向下取整到 1 GiB 并限制在 2–16 GiB，读取失败回退 4 GiB；自定义模式和实例内存覆盖优先。设置页、首页、预检与真正传给 JVM 的 `-Xmx` 使用同一结果；同一实例不允许重复启动。
+- 游戏输出写入 `versions/<实例>/logs/turf-launcher.log`，Minecraft 自身日志仍在 `versions/<实例>/logs/latest.log`。启动日志达到 5 MiB 时在下次启动前轮转为 `turf-launcher.log.1`（仅保留一份备份），日志尾部与弹窗只读取文件末尾最多 1 MiB，避免整文件载入内存。每个游戏进程有独立监视线程：启动后等待 1.5 秒确认进程仍存活，秒退会直接作为启动失败返回退出码与日志归因；运行期间退出会发出 `game://exited`，记录退出码并自动分析异常退出日志，界面显示异常原因、处理建议与会话日志尾部，正常退出只移除运行项。
+- 启动前检查、JVM 参数和界面展示共用后端的运行时内存解析：自动模式取可用物理内存的一半，向下取整到 1 GiB 并限制在 2–16 GiB，读取失败回退 4 GiB；自定义模式和实例内存覆盖优先。设置页、首页、预检与真正传给 JVM 的 `-Xmx` 使用同一结果；同一实例不允许重复启动。预检在「校验文件」开启时对依赖与资源做 SHA1 校验，逐个核对旧版 natives 解压文件是否齐全，并按与启动一致的刷新计划检查账户是否就绪。
+- 实例隔离兼容旧配置：显式写入 `turf.json` 的 `isolated:false` 的旧实例继续使用全局游戏目录，资源页与日志分析读取同一根目录；新实例或缺失标记的实例固定使用 `versions/<实例>`。实例概览会显示「旧版兼容」。
 - 首页启动可取消：检查、补全等待阶段取消会停止前端后续流程，后端已经开始的补全任务不会被撤销；提交 `start_game` 请求后取消按钮立即禁用，避免进程已创建却被界面隐藏。
-- 首页与实例页的启动按钮调用同一命令；运行页通过 `game_process_stats` 读取真实 PID、工作集/峰值/提交内存、占整机 CPU（两次采样归一化到逻辑核数，首次为 `—`）与句柄数，并保留约 48 秒的内存/CPU 趋势；每个进程独立采样与展示。结束进程需二次确认；结束请求先终止进程，再等待监视线程确认退出并清理运行项。
+- 首页与实例页的启动按钮调用同一命令；运行页通过 `game_process_stats` 读取真实 PID、工作集/峰值/提交内存、占整机 CPU（两次采样归一化到逻辑核数，首次为 `—`）与句柄数，并保留约 48 秒的内存/CPU 趋势；每个进程独立采样与展示。结束进程需二次确认；Windows 下优先用 `taskkill /PID <pid> /T /F` 终止进程树，失败时回退直接终止子进程，随后等待监视线程确认退出并清理运行项。
 
 ## 遥测与网络
 

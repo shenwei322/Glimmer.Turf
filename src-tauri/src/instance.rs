@@ -161,10 +161,24 @@ pub fn set_icon(game_dir: &Path, version_id: &str, url: Option<&str>) -> Result<
     fs::write(&path, text).map_err(|error| format!("写入实例配置失败：{error}"))
 }
 
-/// 所有实例都使用 `versions/<id>` 作为游戏目录：mod、资源包、光影、存档与配置
-/// 各自独立；原版库与 assets 仍由启动参数共享。`turf.json` 的 isolated 仅作兼容标记。
-pub fn game_root(game_dir: &Path, version_id: &str) -> Option<PathBuf> {
+/// 旧版显式写入 `isolated: false` 的实例继续共享全局游戏目录；缺失标记或标记为 true
+/// 的实例使用 `versions/<id>`。这样旧存档仍可见，新实例保持默认隔离。
+fn legacy_shared_root(game_dir: &Path, version_id: &str) -> bool {
     instance_path(game_dir, version_id)
+        .map(|dir| dir.join(INSTANCE_META))
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| json.get("isolated").and_then(serde_json::Value::as_bool))
+        == Some(false)
+}
+
+pub fn game_root(game_dir: &Path, version_id: &str) -> Option<PathBuf> {
+    let instance = instance_path(game_dir, version_id)?;
+    if legacy_shared_root(game_dir, version_id) {
+        Some(game_dir.to_path_buf())
+    } else {
+        Some(instance)
+    }
 }
 
 /// 前端资源类别 → 目录名。与 `ResourceKind` 共用映射，避免安装目录与扫描目录漂移。
@@ -379,7 +393,7 @@ pub fn overview(game_dir: &Path, version_id: &str) -> Result<InstanceOverview, S
             version_id,
             Some(&json),
         ),
-        isolated: true,
+        isolated: !legacy_shared_root(game_dir, version_id),
         icon_url: icon_of(game_dir, version_id),
     })
 }
@@ -1670,6 +1684,11 @@ mod tests {
 
         set_isolated(&root, "1.21.11-fabric-0.20.1", false).expect("disable isolation");
         assert!(!is_isolated(&root, "1.21.11-fabric-0.20.1"));
+        assert_eq!(
+            game_root(&root, "1.21.11-fabric-0.20.1"),
+            Some(root.clone()),
+            "旧版显式未隔离实例继续使用全局游戏目录"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1706,6 +1725,9 @@ mod tests {
         assert!(isolated.is_dir());
         // 探针文件用完即删，不留在用户目录里。
         assert!(!isolated.join(".turf-write-probe").exists());
+        set_isolated(&root, id, false).expect("legacy shared mode");
+        let legacy = resource_dir(&root, id, "resourcepack").expect("legacy dir");
+        assert_eq!(legacy, root.join("resourcepacks"));
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -1315,12 +1315,14 @@ export function VersionsPage({
               </div>
               <div className="inst-isolate-row">
                 <div className="inst-isolate-text">
-                  <strong>资源目录</strong>
+                  <strong>{overview?.isolated === false ? "旧版共享目录" : "资源目录"}</strong>
                   <span>
-                    所有实例的 mod、资源包、光影、存档与配置固定存放在 versions/{currentId}；原版库与资源文件共享。
+                    {overview?.isolated === false
+                      ? "检测到旧版 turf.json 的 isolated:false：存档、mod 与配置继续使用全局游戏目录，原版库与资源文件仍共享。"
+                      : `所有实例的 mod、资源包、光影、存档与配置固定存放在 versions/${currentId}；原版库与资源文件共享。`}
                   </span>
                 </div>
-                <span className="badge">独立</span>
+                <span className="badge">{overview?.isolated === false ? "旧版兼容" : "独立"}</span>
               </div>
               <button
                 type="button"

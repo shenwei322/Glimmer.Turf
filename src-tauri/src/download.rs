@@ -1515,6 +1515,32 @@ pub fn extract_natives(natives: &[NativeJar], target: &Path) -> Result<(), Strin
     Ok(())
 }
 
+/// 按 `extract_natives` 相同的过滤规则核对每个应解压文件是否已存在于目标目录。
+pub fn missing_native_files(natives: &[NativeJar], target: &Path) -> Result<u32, String> {
+    let mut missing = 0u32;
+    for native in natives {
+        let bytes = std::fs::read(&native.jar)
+            .map_err(|error| format!("读取本地库失败（{}）：{error}", native.jar.display()))?;
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .map_err(|error| format!("读取本地库失败（{}）：{error}", native.jar.display()))?;
+        for index in 0..archive.len() {
+            let entry = archive
+                .by_index(index)
+                .map_err(|error| format!("读取压缩项失败：{error}"))?;
+            if entry.is_dir() || entry.name().starts_with("META-INF") {
+                continue;
+            }
+            let Some(file_name) = Path::new(entry.name()).file_name() else {
+                continue;
+            };
+            if !target.join(file_name).is_file() {
+                missing += 1;
+            }
+        }
+    }
+    Ok(missing)
+}
+
 pub fn materialize_legacy(
     assets_dir: &Path,
     game_dir: &Path,
@@ -2616,5 +2642,38 @@ mod tests {
         old.finish_run();
         assert!(waiter.await.expect("等待旧运行退出"));
         assert!(!old.running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn missing_native_files_matches_extraction_filter() {
+        let root = std::env::temp_dir().join(format!(
+            "turf-native-check-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let target = root.join("natives");
+        std::fs::create_dir_all(&target).expect("create natives");
+        let jar = root.join("native.jar");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&jar).expect("create jar"));
+        let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+        for (name, bytes) in [
+            ("META-INF/MANIFEST.MF", b"ignored".as_slice()),
+            ("subdir/lwjgl.dll", b"dll".as_slice()),
+            ("foo.txt", b"text".as_slice()),
+        ] {
+            writer.start_file(name, options).expect("start");
+            std::io::Write::write_all(&mut writer, bytes).expect("write");
+        }
+        writer.finish().expect("finish");
+        let natives = vec![NativeJar { jar }];
+        assert_eq!(missing_native_files(&natives, &target).unwrap(), 2);
+        std::fs::write(target.join("lwjgl.dll"), b"dll").unwrap();
+        assert_eq!(missing_native_files(&natives, &target).unwrap(), 1);
+        std::fs::write(target.join("foo.txt"), b"text").unwrap();
+        assert_eq!(missing_native_files(&natives, &target).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

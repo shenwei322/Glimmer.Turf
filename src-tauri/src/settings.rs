@@ -32,6 +32,8 @@ pub struct Settings {
     pub log_level: String,
     /// 自动模式下按实例与机器内存推荐分配值，自定义模式才用 `memory_mb`。
     pub memory_auto: bool,
+    /// `auto` 优先采用版本 JSON 的 default-user-jvm；`g1gc` / `zgc` / `zgc-generational` 强制模板；`none` 不注入 GC 参数。
+    pub jvm_gc: String,
     /// 追加到启动命令的额外 JVM 参数，按空白切分。
     pub java_args: String,
     /// `auto` 自动探测本地代理端口，`direct` 强制直连，`manual` 使用 proxy_url。
@@ -65,6 +67,7 @@ impl Default for Settings {
             telemetry: false,
             log_level: "info".to_owned(),
             memory_auto: true,
+            jvm_gc: "auto".to_owned(),
             java_args: String::new(),
             proxy_mode: "auto".to_owned(),
             proxy_url: String::new(),
@@ -95,7 +98,7 @@ impl Settings {
             out.java_path = path.to_owned();
         }
         if let Some(args) = instance.java_args.as_deref() {
-            out.java_args = args.trim().chars().take(400).collect();
+            out.java_args = args.trim().chars().take(4096).collect();
         }
         out
     }
@@ -149,7 +152,13 @@ impl Settings {
         if !matches!(self.log_level.as_str(), "error" | "warn" | "debug") {
             self.log_level = "info".to_owned();
         }
-        self.java_args = self.java_args.trim().chars().take(400).collect();
+        if !matches!(
+            self.jvm_gc.as_str(),
+            "auto" | "g1gc" | "zgc" | "zgc-generational" | "none"
+        ) {
+            self.jvm_gc = "auto".to_owned();
+        }
+        self.java_args = self.java_args.trim().chars().take(4096).collect();
         if !matches!(self.proxy_mode.as_str(), "direct" | "manual") {
             self.proxy_mode = "auto".to_owned();
         }
@@ -409,5 +418,19 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(settings.sanitized().update_url, DEFAULT_UPDATE_URL);
+    }
+
+    #[test]
+    fn sanitized_validates_gc_mode_and_allows_longer_quoted_args() {
+        let args = format!("-Dfoo=\"{}\"", "x".repeat(500));
+        let settings = Settings {
+            jvm_gc: "invalid".to_owned(),
+            java_args: args.clone(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(settings.jvm_gc, "auto");
+        assert_eq!(settings.java_args, args);
+        assert!(settings.java_args.len() > 400);
     }
 }

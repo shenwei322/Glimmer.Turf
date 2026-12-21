@@ -81,7 +81,7 @@ fn under(path: &Path, root: &Path) -> bool {
 pub fn check(
     settings: &Settings,
     version_id: &str,
-    has_account: bool,
+    account_status: Result<String, String>,
     authlib_server: &str,
     app: Option<&AppHandle>,
 ) -> PreflightReport {
@@ -161,7 +161,7 @@ pub fn check(
                 let mut asset_missing = 0u32;
 
                 for job in &plan.jobs {
-                    if !download::job_missing(job, false) {
+                    if !download::job_missing(job, settings.verify_files) {
                         continue;
                     }
                     missing_bytes += job.size;
@@ -186,21 +186,22 @@ pub fn check(
                 });
 
                 let natives_dir = plan.version_dir.join("natives");
-                let natives_ready = plan.natives.is_empty()
-                    || std::fs::read_dir(&natives_dir)
-                        .map(|mut entries| entries.next().is_some())
-                        .unwrap_or(false);
-                items.push(if natives_ready {
-                    item("natives", "本地库", "ok", "已解压".to_owned(), false)
-                } else {
-                    item(
-                        "natives",
-                        "本地库",
-                        "missing",
-                        "本地库未解压".to_owned(),
-                        true,
-                    )
-                });
+                match download::missing_native_files(&plan.natives, &natives_dir) {
+                    Ok(0) => {
+                        items.push(item("natives", "本地库", "ok", "已解压".to_owned(), false))
+                    }
+                    Ok(count) => {
+                        missing_files += count;
+                        items.push(item(
+                            "natives",
+                            "本地库",
+                            "missing",
+                            format!("缺少 {count} 个已解压本地库文件"),
+                            true,
+                        ));
+                    }
+                    Err(error) => items.push(item("natives", "本地库", "missing", error, true)),
+                }
 
                 items.push(if asset_missing == 0 {
                     item("assets", "游戏资源", "ok", "全部就位".to_owned(), false)
@@ -241,16 +242,9 @@ pub fn check(
         item("memory", "内存分配", "ok", format!("{memory} MB"), false)
     });
 
-    items.push(if has_account {
-        item("account", "账户", "ok", "已就绪".to_owned(), false)
-    } else {
-        item(
-            "account",
-            "账户",
-            "missing",
-            "没有可用账户，请先在账户页添加".to_owned(),
-            false,
-        )
+    items.push(match account_status {
+        Ok(detail) => item("account", "账户", "ok", detail, false),
+        Err(error) => item("account", "账户", "missing", error, false),
     });
 
     // 第三方账户在启动时才注入器，缺 jar 会晚一步失败，体检阶段先拦下。
@@ -406,7 +400,13 @@ mod tests {
             ..Settings::default()
         };
 
-        let report = check(&settings, "1.20.1", true, "", None);
+        let report = check(
+            &settings,
+            "1.20.1",
+            Ok("离线账户 已就绪".to_owned()),
+            "",
+            None,
+        );
         let ids: Vec<&str> = report.items.iter().map(|item| item.id.as_str()).collect();
 
         assert!(ids.contains(&"version"), "缺少版本文件检查");
@@ -436,7 +436,13 @@ mod tests {
             ..Settings::default()
         };
 
-        let report = check(&settings, "1.20.1", true, "https://example.com", None);
+        let report = check(
+            &settings,
+            "1.20.1",
+            Ok("第三方账户 已就绪".to_owned()),
+            "https://example.com",
+            None,
+        );
         let injector = report
             .items
             .iter()

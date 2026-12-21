@@ -35,6 +35,13 @@ type MemoryMode = "auto" | "custom";
 
 const MIN_MEMORY = 512;
 const MAX_MEMORY = 32768;
+const GC_MODES = [
+  { value: "auto", label: "自动（官方默认优先）" },
+  { value: "g1gc", label: "G1GC（兼容）" },
+  { value: "zgc", label: "ZGC" },
+  { value: "zgc-generational", label: "分代 ZGC（Java 21+）" },
+  { value: "none", label: "不注入 GC 参数" },
+];
 const JAVA_CHOICES = [
   { feature: 8, label: "Java 8", note: "Minecraft 1.16.5 及更早版本" },
   { feature: 17, label: "Java 17", note: "Minecraft 1.17 – 1.20.4" },
@@ -391,6 +398,26 @@ export function JavaRuntimePanel({ onToast }: JavaRuntimePanelProps) {
                 { value: "custom", label: "自定义" },
               ]}
               onChange={(next) => void persist({ memoryAuto: next === "auto" })}
+            />
+          </div>
+        </div>
+
+        <div className="setting-row">
+          <div className="setting-label">
+            <strong>垃圾回收器</strong>
+            <span>
+              自动模式优先采用版本 JSON 的 default-user-jvm，没有官方建议时回退 G1GC；手动选择会覆盖官方模板
+            </span>
+          </div>
+          <div className="setting-control">
+            <Select
+              value={settings?.jvmGc ?? "auto"}
+              options={GC_MODES}
+              onChange={(next) =>
+                void persist({ jvmGc: next as LauncherSettings["jvmGc"] })
+              }
+              ariaLabel="垃圾回收器"
+              triggerClassName="setting-select"
             />
           </div>
         </div>

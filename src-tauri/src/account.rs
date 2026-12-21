@@ -290,37 +290,78 @@ fn encode_store(store: &AccountStore) -> Result<String, String> {
     serde_json::to_string_pretty(&disk).map_err(|error| format!("账户序列化失败：{error}"))
 }
 
-fn decode_secret(field: &mut String) -> Result<bool, String> {
+enum SecretRead {
+    Empty,
+    Plain,
+    Protected,
+    Failed,
+}
+
+fn decode_secret(field: &mut String) -> SecretRead {
     if field.is_empty() {
-        return Ok(false);
+        return SecretRead::Empty;
     }
     if field.starts_with(SECRET_PREFIX) {
-        *field = unprotect_secret(field)?;
-        Ok(false)
+        match unprotect_secret(field) {
+            Ok(value) => {
+                *field = value;
+                SecretRead::Protected
+            }
+            Err(_) => SecretRead::Failed,
+        }
     } else {
-        Ok(true)
+        SecretRead::Plain
     }
 }
 
-fn decode_store(text: &str) -> Result<(AccountStore, bool), String> {
+/// 返回（账户表、是否含旧明文、是否有无法解密的令牌）。
+/// 单个账户解密失败只清空该账户令牌并保留元数据，不再丢弃整库或覆盖原文件。
+fn decode_store(text: &str) -> Result<(AccountStore, bool, bool), String> {
     let mut store: AccountStore =
         serde_json::from_str(text).map_err(|error| format!("账户文件解析失败：{error}"))?;
     let mut legacy_plaintext = false;
+    let mut decrypt_failed = false;
     for account in &mut store.accounts {
-        legacy_plaintext |= decode_secret(&mut account.access_token)?;
-        legacy_plaintext |= decode_secret(&mut account.refresh_token)?;
+        let access = decode_secret(&mut account.access_token);
+        let refresh = decode_secret(&mut account.refresh_token);
+        let failed = matches!(access, SecretRead::Failed) || matches!(refresh, SecretRead::Failed);
+        if failed {
+            account.access_token.clear();
+            account.refresh_token.clear();
+            decrypt_failed = true;
+        } else {
+            legacy_plaintext |=
+                matches!(access, SecretRead::Plain) || matches!(refresh, SecretRead::Plain);
+        }
     }
-    Ok((store, legacy_plaintext))
+    Ok((store, legacy_plaintext, decrypt_failed))
+}
+
+fn backup_corrupt(path: &Path) -> Option<PathBuf> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".corrupt-{stamp}"));
+    let backup = path.with_file_name(name);
+    if fs::rename(path, &backup).is_ok() {
+        return Some(backup);
+    }
+    fs::copy(path, &backup).ok().map(|_| backup)
 }
 
 fn load_from(path: &Path) -> AccountStore {
     let Ok(text) = fs::read_to_string(path) else {
         return AccountStore::default();
     };
-    let (mut store, legacy_plaintext) = match decode_store(&text) {
+    let (mut store, legacy_plaintext, decrypt_failed) = match decode_store(&text) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("[account] {error}");
+            if let Some(backup) = backup_corrupt(path) {
+                eprintln!("[account] 已备份损坏的账户文件到 {}", backup.display());
+            }
             return AccountStore::default();
         }
     };
@@ -335,7 +376,7 @@ fn load_from(path: &Path) -> AccountStore {
     {
         store.active_id = store.accounts[0].info.id.clone();
     }
-    if legacy_plaintext {
+    if legacy_plaintext && !decrypt_failed {
         if let Err(error) = save_to_path(path, &store) {
             eprintln!("[account] 旧账户令牌加密迁移失败：{error}");
         }
@@ -348,7 +389,24 @@ fn save_to_path(path: &Path, store: &AccountStore) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|error| format!("无法创建账户目录：{error}"))?;
     }
     let text = encode_store(store)?;
-    fs::write(path, text).map_err(|error| format!("账户写入失败：{error}"))
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = path.with_file_name(tmp_name);
+    let write_result = (|| -> Result<(), String> {
+        let mut file =
+            fs::File::create(&tmp).map_err(|error| format!("创建账户临时文件失败：{error}"))?;
+        std::io::Write::write_all(&mut file, text.as_bytes())
+            .map_err(|error| format!("写入账户临时文件失败：{error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("同步账户临时文件失败：{error}"))?;
+        drop(file);
+        fs::rename(&tmp, path).map_err(|error| format!("替换账户文件失败：{error}"))
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn load() -> AccountStore {
@@ -1264,8 +1322,9 @@ mod tests {
             assert!(!text.contains("access-secret"));
             assert!(!text.contains("refresh-secret"));
         }
-        let (decoded, legacy) = decode_store(&text).expect("decode store");
+        let (decoded, legacy, failed) = decode_store(&text).expect("decode store");
         assert!(!legacy);
+        assert!(!failed);
         assert_eq!(decoded.accounts[0].access_token, "access-secret");
         assert_eq!(decoded.accounts[0].refresh_token, "refresh-secret");
     }
@@ -1274,8 +1333,9 @@ mod tests {
     fn legacy_plaintext_account_store_is_detected_and_decodable() {
         let store = authlib_store("legacy-access");
         let text = serde_json::to_string_pretty(&store).expect("serialize legacy");
-        let (decoded, legacy) = decode_store(&text).expect("decode legacy");
+        let (decoded, legacy, failed) = decode_store(&text).expect("decode legacy");
         assert!(legacy);
+        assert!(!failed);
         assert_eq!(decoded.accounts[0].access_token, "legacy-access");
     }
 
@@ -1304,13 +1364,70 @@ mod tests {
             assert!(!disk.contains("legacy-access-secret"));
             assert!(!disk.contains("legacy-refresh-secret"));
             assert!(disk.contains(SECRET_PREFIX));
-            let (decoded, legacy) = decode_store(&disk).expect("decode migrated file");
+            let (decoded, legacy, failed) = decode_store(&disk).expect("decode migrated file");
             assert!(!legacy);
+            assert!(!failed);
             assert_eq!(decoded.accounts[0].access_token, "legacy-access-secret");
             assert_eq!(decoded.accounts[0].refresh_token, "legacy-refresh-secret");
         }
         #[cfg(not(target_os = "windows"))]
         let _ = disk;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn undecryptable_account_keeps_metadata_and_clears_only_tokens() {
+        let raw = r#"{
+            "accounts": [{
+                "id": "microsoft:user-1",
+                "username": "Official",
+                "uuid": "00000000-0000-0000-0000-000000000001",
+                "accountType": "微软账户",
+                "expiresAt": 9999999999,
+                "accessToken": "dpapi:v1:00",
+                "refreshToken": "dpapi:v1:00",
+                "server": ""
+            }],
+            "activeId": "microsoft:user-1"
+        }"#;
+        let (store, legacy, failed) = decode_store(raw).expect("decode partial failure");
+        assert!(failed);
+        assert!(!legacy);
+        assert_eq!(store.accounts.len(), 1);
+        assert_eq!(store.accounts[0].info.username, "Official");
+        assert_eq!(store.accounts[0].info.account_type, "微软账户");
+        assert!(store.accounts[0].access_token.is_empty());
+        assert!(store.accounts[0].refresh_token.is_empty());
+        assert!(launch_readiness(&store).is_err());
+    }
+
+    #[test]
+    fn corrupt_account_file_is_backed_up_before_default_store() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "turf-account-corrupt-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("accounts.json");
+        fs::write(&path, "{not valid json").expect("write corrupt file");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.accounts.len(), 1);
+        assert_eq!(loaded.accounts[0].info.account_type, "离线账户");
+        assert!(!path.exists(), "损坏文件应被移走备份");
+        let backup = fs::read_dir(&dir)
+            .expect("read dir")
+            .flatten()
+            .find(|entry| entry.file_name().to_string_lossy().contains(".corrupt-"))
+            .expect("backup file");
+        assert_eq!(
+            fs::read_to_string(backup.path()).expect("read backup"),
+            "{not valid json"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

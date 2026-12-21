@@ -415,6 +415,10 @@ interface DownloadPageProps {
 
 const FAVORITES_KEY = "turf:favorites";
 
+function taskCreatedAt() {
+  return Date.now();
+}
+
 function readFavorites(): Set<string> {
   try {
     const raw = window.localStorage.getItem(FAVORITES_KEY);
@@ -767,7 +771,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
       alive = false;
       dispose?.();
     };
-  }, [refreshInstalled]);
+  }, [refreshInstalled, onToast]);
 
   useLayoutEffect(() => {
     const root = rootRef.current;
@@ -1513,7 +1517,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         title: `安装 ${entry.name}`,
         category,
         gameVersion: request.instance.gameVersion,
-        createdAt: Date.now(),
+        createdAt: taskCreatedAt(),
         iconUrl: request.iconUrl,
       });
       await downloadApi.startFile({

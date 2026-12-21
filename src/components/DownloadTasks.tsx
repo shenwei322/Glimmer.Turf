@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { McVersionIcon } from "./McVersionIcon";
 import {
   Box,
@@ -160,12 +160,24 @@ function TaskCard({ task, meta, Icon, onPause, onResume, onCancel }: TaskCardPro
       ? steps.length
       : Math.min(steps.length - 1, Math.floor((percent / 100) * steps.length));
   const stepPercent = Math.round(((percent * steps.length) / 100 - activeStep) * 100);
-  const [speedHistory, setSpeedHistory] = useState<number[]>([]);
+  const [speedLog, setSpeedLog] = useState<{
+    speed: number;
+    phase: TaskPhase;
+    history: number[];
+  }>(() => ({
+    speed: task.speed,
+    phase: task.phase,
+    history: ACTIVE.includes(task.phase) && task.speed > 0 ? [task.speed] : [],
+  }));
 
-  useEffect(() => {
-    if (!ACTIVE.includes(task.phase) || task.speed <= 0) return;
-    setSpeedHistory((previous) => [...previous.slice(-11), task.speed]);
-  }, [task.speed, task.phase]);
+  if (task.speed !== speedLog.speed || task.phase !== speedLog.phase) {
+    const history =
+      ACTIVE.includes(task.phase) && task.speed > 0
+        ? [...speedLog.history.slice(-11), task.speed]
+        : speedLog.history;
+    setSpeedLog({ speed: task.speed, phase: task.phase, history });
+  }
+  const speedHistory = speedLog.history;
 
   const spark = useMemo(() => {
     const values = speedHistory.length > 1 ? speedHistory : [task.speed || 0, task.speed || 0];

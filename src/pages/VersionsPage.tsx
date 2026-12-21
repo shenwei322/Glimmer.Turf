@@ -117,6 +117,10 @@ function readHash(): { tab: Tab; instance: string } {
   return { tab, instance: decodeHashPart(parts[2] ?? "") };
 }
 
+function writeTabHash(next: Tab) {
+  window.location.hash = next === "overview" ? "versions" : `versions/${next}`;
+}
+
 function dateOf(seconds: number) {
   if (!seconds) return "未知";
   return new Date(seconds * 1000).toLocaleString("zh-CN", { hour12: false });
@@ -431,7 +435,7 @@ export function VersionsPage({
 
   const goTab = (next: Tab) => {
     setTab(next);
-    window.location.hash = next === "overview" ? "versions" : `versions/${next}`;
+    writeTabHash(next);
   };
 
   const toggle = async (file: ResourceFile, enabled: boolean) => {

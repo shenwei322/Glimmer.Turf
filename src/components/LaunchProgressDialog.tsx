@@ -22,22 +22,23 @@ export function LaunchProgressDialog({
   onCancel,
   cancellable = true,
 }: LaunchProgressDialogProps) {
-  const [displayStep, setDisplayStep] = useState(activeStep);
+  const [displayStep, setDisplayStep] = useState(() => (open ? 0 : activeStep));
+  const [tracked, setTracked] = useState({ open, activeStep });
+
+  if (open !== tracked.open || activeStep !== tracked.activeStep) {
+    const wasOpen = tracked.open;
+    setTracked({ open, activeStep });
+    if (open && !wasOpen) setDisplayStep(0);
+    else if (activeStep < displayStep) setDisplayStep(activeStep);
+  }
 
   useEffect(() => {
-    if (activeStep <= displayStep) {
-      setDisplayStep(activeStep);
-      return;
-    }
+    if (!open || activeStep <= displayStep) return;
     const timer = window.setTimeout(() => {
       setDisplayStep((current) => Math.min(current + 1, activeStep));
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [activeStep, displayStep]);
-
-  useEffect(() => {
-    if (open) setDisplayStep(0);
-  }, [open]);
+  }, [open, activeStep, displayStep]);
 
   const active = displayStep < steps.length ? displayStep : -1;
 

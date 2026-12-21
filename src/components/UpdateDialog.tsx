@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { ArrowDownToLine, ArrowLeftRight, ArrowRight, ExternalLink, RefreshCw, ShieldAlert, Sparkles, Wrench } from "lucide-react";
 import { Modal } from "./Modal";
@@ -24,11 +24,11 @@ export function UpdateDialog({ state }: UpdateDialogProps) {
   const { info, visible, phase, progress, error, mirror, setMirror } = state;
   const barRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
-  const [coverFailed, setCoverFailed] = useState(false);
+  const [failedCover, setFailedCover] = useState("");
 
-  useEffect(() => {
-    setCoverFailed(false);
-  }, [info?.coverImage]);
+  const coverImage = info?.coverImage ?? "";
+  if (failedCover && failedCover !== coverImage) setFailedCover("");
+  const coverFailed = failedCover !== "" && failedCover === coverImage;
 
   const downloading = phase === "downloading" || phase === "verifying";
   const finishing = phase === "ready" || phase === "installing";
@@ -117,12 +117,12 @@ export function UpdateDialog({ state }: UpdateDialogProps) {
         </span>
       </div>
 
-      {info.coverImage && !coverFailed ? (
+      {coverImage && !coverFailed ? (
         <div className="update-cover" data-modal-item>
           <img
-            src={info.coverImage}
+            src={coverImage}
             alt={`Glimmer ${info.version} 更新封面`}
-            onError={() => setCoverFailed(true)}
+            onError={() => setFailedCover(coverImage)}
           />
         </div>
       ) : null}

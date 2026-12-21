@@ -41,7 +41,9 @@ type ToastFn = (text: string, kind?: "info" | "success" | "error") => void;
 export function useLauncherUpdate(onToast: ToastFn): LauncherUpdateController {
   const [info, setInfo] = useState<LauncherUpdate | null>(null);
   const [visible, setVisible] = useState(false);
-  const [phase, setPhase] = useState<UpdatePhase>("idle");
+  const [phase, setPhase] = useState<UpdatePhase>(() =>
+    isDesktop() && isAutoUpdateEnabled() ? "checking" : "idle"
+  );
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [error, setError] = useState("");
   const [mirror, setMirror] = useState("");
@@ -61,7 +63,6 @@ export function useLauncherUpdate(onToast: ToastFn): LauncherUpdateController {
     // 设置里关掉「启动时检查更新」后，本次启动不再打扰，手动检查仍可用。
     if (!isAutoUpdateEnabled()) return;
 
-    setPhase("checking");
     launcherUpdateApi
       .check()
       .then((data) => {

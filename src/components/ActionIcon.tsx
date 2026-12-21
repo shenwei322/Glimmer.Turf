@@ -16,8 +16,8 @@ interface ActionIconProps {
 /**
  * 按钮上的异步动作图标：静息 → 进行中 → 勾选 → 静息，每次切换都是一次 path 形变。
  *
- * phase 用 state 而不是直接由 props 派生：`active` 回落的同一帧就要切到勾选态，
- * 派生写法会先渲染一帧静息图标，形变会多绕一段。用 layout effect 在 paint 前落定。
+ * 勾选态由 `flashing` 记录：`active` 回落的同一帧在渲染期切到勾选态，
+ * 复位定时器交给 layout effect，避免先闪一帧静息图标。
  */
 export function ActionIcon({
   active,
@@ -27,21 +27,21 @@ export function ActionIcon({
   className,
   flashMs = 900,
 }: ActionIconProps) {
-  const [phase, setPhase] = useState<"idle" | "busy" | "done">(active ? "busy" : "idle");
-  const previous = useRef(active);
+  const [flashing, setFlashing] = useState(false);
+  const [previousActive, setPreviousActive] = useState(active);
+
+  if (active !== previousActive) {
+    setPreviousActive(active);
+    setFlashing(!active);
+  }
 
   useLayoutEffect(() => {
-    if (active === previous.current) return;
-    previous.current = active;
-    if (active) {
-      setPhase("busy");
-      return;
-    }
-    setPhase("done");
-    const timer = window.setTimeout(() => setPhase("idle"), flashMs);
+    if (!flashing) return;
+    const timer = window.setTimeout(() => setFlashing(false), flashMs);
     return () => window.clearTimeout(timer);
-  }, [active, flashMs]);
+  }, [flashing, flashMs]);
 
+  const phase = active ? "busy" : flashing ? "done" : "idle";
   const icon = phase === "busy" ? busy : phase === "done" ? done : idle;
   return <MorphIcon icon={icon} className={className} duration={phase === "busy" ? 0.24 : 0.3} />;
 }
@@ -61,11 +61,16 @@ interface CopyActionIconProps {
  */
 export function CopyActionIcon({ copied, className, flashMs = 900 }: CopyActionIconProps) {
   const [done, setDone] = useState(copied);
+  const [previousCopied, setPreviousCopied] = useState(copied);
   const timerRef = useRef<number | null>(null);
+
+  if (copied !== previousCopied) {
+    setPreviousCopied(copied);
+    if (copied) setDone(true);
+  }
 
   useLayoutEffect(() => {
     if (!copied) return;
-    setDone(true);
     // 连点续期：先清掉上一次未触发的复位，避免旧定时器提前抹掉新的勾选态。
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {

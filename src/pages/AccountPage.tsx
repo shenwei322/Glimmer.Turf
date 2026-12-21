@@ -94,7 +94,7 @@ export function AccountPage({ onToast, onBack }: AccountPageProps) {
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
   const [detailId, setDetailId] = useState(() => detailFromHash());
-  const [offlinePreview, setOfflinePreview] = useState("");
+  const [offlinePreview, setOfflinePreview] = useState<{ name: string; uuid: string } | null>(null);
 
   const addAuthlib = async () => {
     if (busy || !authUser.trim() || !authPass) return;
@@ -153,19 +153,16 @@ export function AccountPage({ onToast, onBack }: AccountPageProps) {
   // 离线用户名 → UUID 预览，走的是后端 add_offline 用的同一个算法，避免前后端算出两个值。
   useEffect(() => {
     const name = offlineName.trim();
-    if (!isDesktop() || !name) {
-      setOfflinePreview("");
-      return;
-    }
+    if (!isDesktop() || !name) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       downloadApi
         .offlineUuid(name)
         .then((uuid) => {
-          if (!cancelled) setOfflinePreview(uuid);
+          if (!cancelled) setOfflinePreview({ name, uuid });
         })
         .catch(() => {
-          if (!cancelled) setOfflinePreview("");
+          if (!cancelled) setOfflinePreview({ name, uuid: "" });
         });
     }, 180);
     return () => {
@@ -348,6 +345,9 @@ export function AccountPage({ onToast, onBack }: AccountPageProps) {
   }, []);
 
   const offlineEdit = editTarget?.accountType === "离线账户";
+  const offlineQuery = offlineName.trim();
+  const offlinePreviewText =
+    isDesktop() && offlineQuery && offlinePreview?.name === offlineQuery ? offlinePreview.uuid : "";
 
   return (
     <div className={`page${detailAccount ? " is-detail" : ""}`} ref={rootRef}>
@@ -678,9 +678,9 @@ export function AccountPage({ onToast, onBack }: AccountPageProps) {
                   添加
                 </button>
               </div>
-              {offlinePreview && (
+              {offlinePreviewText && (
                 <p className="account-uuid-preview">
-                  离线 UUID <span className="is-mono">{offlinePreview}</span>
+                  离线 UUID <span className="is-mono">{offlinePreviewText}</span>
                 </p>
               )}
             </div>

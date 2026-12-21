@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, Info, Layers, X } from "lucide-react";
 import { Modal } from "./Modal";
 import { Select } from "./Select";
@@ -75,6 +75,8 @@ function resourcesOf(
   return resources.mods;
 }
 
+const EMPTY_NAMES: ReadonlySet<string> = new Set();
+
 export function ResourceInstallDialog({
   open,
   project,
@@ -86,28 +88,49 @@ export function ResourceInstallDialog({
   onInstall,
   onInstallPack,
 }: ResourceInstallDialogProps) {
-  const [instanceId, setInstanceId] = useState("");
-  const [versionId, setVersionId] = useState("");
-  const [loadedVersions, setLoadedVersions] = useState<ProjectVersion[]>([]);
-  const [versionsLoading, setVersionsLoading] = useState(false);
-  const [versionsError, setVersionsError] = useState("");
-  const [deps, setDeps] = useState<ResolvedDependency[]>([]);
-  const [depsLoading, setDepsLoading] = useState(false);
-  const [installed, setInstalled] = useState<Set<string>>(new Set());
-  const [freeBytes, setFreeBytes] = useState<number | null>(null);
-  const [starting, setStarting] = useState(false);
-  const [error, setError] = useState("");
-  const seq = useRef(0);
-  const openedFor = useRef("");
-
   const title = project?.title ?? "";
   const isPack = kind === "modpack";
+  const openKey = `${project?.id ?? ""}|${kind}`;
+
+  const [instanceId, setInstanceId] = useState("");
+  const [versionId, setVersionId] = useState("");
+  const [error, setError] = useState("");
+  const [starting, setStarting] = useState(false);
+  const [session, setSession] = useState(() => ({ open, key: openKey, token: 0 }));
+  const [versionsState, setVersionsState] = useState<{
+    key: string;
+    loading: boolean;
+    error: string;
+    list: ProjectVersion[];
+  }>({ key: "", loading: false, error: "", list: [] });
+  const [installedState, setInstalledState] = useState<{
+    key: string;
+    names: ReadonlySet<string>;
+  }>({ key: "", names: EMPTY_NAMES });
+  const [depsState, setDepsState] = useState<{
+    key: string;
+    loading: boolean;
+    list: ResolvedDependency[];
+  }>({ key: "", loading: false, list: [] });
+  const [freeState, setFreeState] = useState<{ key: string; value: number | null }>({
+    key: "",
+    value: null,
+  });
+
   const usable = useMemo(
     () => instances.filter((entry) => accepts(entry, kind)),
     [instances, kind]
   );
   const instance = usable.find((entry) => entry.id === instanceId) ?? null;
 
+  const versionsKey =
+    open && project && !versions ? `${session.token}|${project.source}|${project.id}` : "";
+  const loadedVersions =
+    versionsKey !== "" && versionsState.key === versionsKey ? versionsState.list : [];
+  const versionsLoading =
+    versionsKey !== "" && (versionsState.key !== versionsKey || versionsState.loading);
+  const versionsError =
+    versionsKey !== "" && versionsState.key === versionsKey ? versionsState.error : "";
   const allVersions = versions ?? loadedVersions;
 
   const compatible = useMemo(() => {
@@ -124,106 +147,105 @@ export function ResourceInstallDialog({
   /// 与 Select 的兜底一致：选中值不在列表里时按第一项处理，避免「界面显示了版本、按钮却静默不响应」。
   const version = compatible.find((entry) => entry.id === versionId) ?? compatible[0] ?? null;
 
-  useEffect(() => {
-    if (!open) {
-      openedFor.current = "";
-      return;
+  const enterSession = open && (!session.open || openKey !== session.key);
+  if (open !== session.open || enterSession) {
+    setSession({ open, key: openKey, token: session.token + (enterSession ? 1 : 0) });
+    if (enterSession) {
+      setInstanceId("");
+      setVersionId("");
+      setError("");
+      setStarting(false);
     }
-    const key = `${project?.id ?? ""}|${kind}`;
-    if (openedFor.current === key) return;
-    openedFor.current = key;
-    seq.current += 1;
-    setInstanceId("");
-    setVersionId("");
-    setError("");
-    setStarting(false);
-    setDeps([]);
-    setLoadedVersions([]);
-    setVersionsError("");
-  }, [open, project?.id, kind]);
+  }
 
-  // 实例列表可能晚于对话框打开才到位，空选时补一个默认实例。
-  useEffect(() => {
-    if (!open) return;
-    if (instanceId && usable.some((entry) => entry.id === instanceId)) return;
-    setInstanceId(usable[0]?.id ?? "");
-  }, [open, instanceId, usable]);
+  // 实例列表可能晚于对话框打开才到位，空选或失效时回落到第一个可用实例。
+  if (open && !(instanceId && usable.some((entry) => entry.id === instanceId))) {
+    const fallback = usable[0]?.id ?? "";
+    if (fallback !== instanceId) setInstanceId(fallback);
+  }
+
+  // 版本列表就绪后：优先沿用详情弹层选中的版本，否则落到第一个兼容版本。
+  if (open && !(versionId && compatible.some((entry) => entry.id === versionId))) {
+    const preferred = initialVersion
+      ? compatible.find((entry) => entry.id === initialVersion.id)
+      : undefined;
+    const fallback = preferred?.id ?? compatible[0]?.id ?? "";
+    if (fallback !== versionId) setVersionId(fallback);
+  }
+
+  const installedKey = open && instance && !isPack ? `${instance.id}|${kind}` : "";
+  const installed =
+    installedKey !== "" && installedState.key === installedKey ? installedState.names : EMPTY_NAMES;
+
+  const depsKey =
+    open && project && project.source === "modrinth" && kind === "mod" && version && instance
+      ? `${session.token}|${project.id}|${instance.id}|${version.id}`
+      : "";
+  const deps = depsKey !== "" && depsState.key === depsKey ? depsState.list : [];
+  const depsLoading = depsKey !== "" && (depsState.key !== depsKey || depsState.loading);
+
+  const freeKey = open && !isPack && instance ? `${session.token}|${instance.id}|${kind}` : "";
+  const freeBytes = freeKey !== "" && freeState.key === freeKey ? freeState.value : null;
 
   useEffect(() => {
-    if (!open || !project || versions) return;
+    if (!versionsKey || !project) return;
     let cancelled = false;
-    const current = seq.current;
-    setVersionsLoading(true);
-    setVersionsError("");
     projectVersions(project)
       .then((list) => {
-        if (!cancelled && current === seq.current) setLoadedVersions(list);
-      })
-      .catch((cause) => {
-        if (!cancelled && current === seq.current) {
-          setVersionsError(cause instanceof Error ? cause.message : String(cause));
+        if (!cancelled) {
+          setVersionsState({ key: versionsKey, loading: false, error: "", list });
         }
       })
-      .finally(() => {
-        if (!cancelled && current === seq.current) setVersionsLoading(false);
+      .catch((cause) => {
+        if (!cancelled) {
+          setVersionsState({
+            key: versionsKey,
+            loading: false,
+            error: cause instanceof Error ? cause.message : String(cause),
+            list: [],
+          });
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [open, project, versions]);
-
-  // 版本列表就绪后：优先沿用详情弹层选中的版本，否则落到第一个兼容版本。
-  useEffect(() => {
-    if (!open) return;
-    if (versionId && compatible.some((entry) => entry.id === versionId)) return;
-    const preferred = initialVersion
-      ? compatible.find((entry) => entry.id === initialVersion.id)
-      : undefined;
-    setVersionId(preferred?.id ?? compatible[0]?.id ?? "");
-  }, [open, compatible, initialVersion, versionId]);
+  }, [versionsKey, project]);
 
   useEffect(() => {
-    if (!open || !instance || isPack) {
-      setInstalled(new Set());
-      return;
-    }
+    if (!installedKey || !instance) return;
     let cancelled = false;
     downloadApi
       .instanceResources(instance.id)
       .then((resources) => {
-        if (cancelled) return;
-        setInstalled(
-          new Set(resourcesOf(resources, kind).map((file) => file.name.toLowerCase()))
-        );
+        if (!cancelled) {
+          setInstalledState({
+            key: installedKey,
+            names: new Set(resourcesOf(resources, kind).map((file) => file.name.toLowerCase())),
+          });
+        }
       })
       .catch(() => {
-        if (!cancelled) setInstalled(new Set());
+        if (!cancelled) setInstalledState({ key: installedKey, names: EMPTY_NAMES });
       });
     return () => {
       cancelled = true;
     };
-  }, [open, instance, kind, isPack]);
+  }, [installedKey, instance, kind]);
 
   useEffect(() => {
-    setDeps([]);
-    if (!open || kind !== "mod" || !version || !instance) return;
-    if (project?.source !== "modrinth") return;
+    if (!depsKey || !version || !instance) return;
     let cancelled = false;
-    setDepsLoading(true);
     resolveDependencies(version, instance.gameVersion, instance.loader.toLowerCase())
       .then((list) => {
-        if (!cancelled) setDeps(list);
+        if (!cancelled) setDepsState({ key: depsKey, loading: false, list });
       })
       .catch(() => {
-        if (!cancelled) setDeps([]);
-      })
-      .finally(() => {
-        if (!cancelled) setDepsLoading(false);
+        if (!cancelled) setDepsState({ key: depsKey, loading: false, list: [] });
       });
     return () => {
       cancelled = true;
     };
-  }, [open, kind, version, instance, project?.source]);
+  }, [depsKey, version, instance]);
 
   const pending = deps.filter(
     (dependency) =>
@@ -235,22 +257,21 @@ export function ResourceInstallDialog({
 
   // 前置检查：目标盘剩余空间，装之前先看会不会写到满盘。
   useEffect(() => {
-    setFreeBytes(null);
-    if (!open || isPack || !instance) return;
+    if (!freeKey || !instance) return;
     let cancelled = false;
     downloadApi
       .resourceInstallDir(instance.id, kind)
       .then((dir) => downloadApi.diskSpace(dir))
       .then((space) => {
-        if (!cancelled) setFreeBytes(space?.freeBytes ?? null);
+        if (!cancelled) setFreeState({ key: freeKey, value: space?.freeBytes ?? null });
       })
       .catch(() => {
-        if (!cancelled) setFreeBytes(null);
+        if (!cancelled) setFreeState({ key: freeKey, value: null });
       });
     return () => {
       cancelled = true;
     };
-  }, [open, isPack, instance, kind]);
+  }, [freeKey, instance, kind]);
 
   const mainFile = version ? primaryFileOf(version) : null;
   const totalBytes =

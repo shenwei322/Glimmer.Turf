@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import gsap from "gsap";
 import { Minus, Square, X } from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -30,7 +31,6 @@ export function TitleBar() {
     let disposed = false;
 
     (async () => {
-      const { getCurrentWindow } = await import("@tauri-apps/api/window");
       const win = getCurrentWindow();
       if (disposed) return;
       setMaximized(await win.isMaximized());
@@ -48,7 +48,6 @@ export function TitleBar() {
   if (!isTauri) return null;
 
   const run = async (kind: "min" | "max" | "close") => {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
     if (kind === "min") await win.minimize();
     else if (kind === "max") await win.toggleMaximize();

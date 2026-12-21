@@ -477,18 +477,37 @@ async fn settle_import(
     target: &ImportTarget,
     created: bool,
     outcome: &Result<ImportReport, String>,
-) {
-    match outcome {
-        Ok(_) => task.set_phase_without_app("done", "导入完成"),
-        Err(message) if task.cancelled() => {
-            task.set_phase_error("cancelled", "已取消导入", message);
+) -> Result<ImportReport, String> {
+    // 取消优先于结果：即便解压刚好完成，只要用户已取消，就按取消收尾并清理本次新实例。
+    if task.cancelled() {
+        let message = outcome
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| "已取消导入".to_owned());
+        task.set_phase_error("cancelled", "已取消导入", &message);
+        report(task.progress());
+        if created {
+            let dir = target.dir.clone();
+            let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(dir)).await;
         }
-        Err(message) => task.set_phase_error("error", "导入失败", message),
+        return Err(message);
     }
-    report(task.progress());
-    if outcome.is_err() && created {
-        let dir = target.dir.clone();
-        let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(dir)).await;
+    match outcome {
+        Ok(result) => {
+            task.set_phase_without_app("done", "导入完成");
+            report(task.progress());
+            Ok(result.clone())
+        }
+        Err(message) => {
+            task.set_phase_error("error", "导入失败", message);
+            report(task.progress());
+            if created {
+                let dir = target.dir.clone();
+                let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(dir)).await;
+            }
+            Err(message.clone())
+        }
     }
 }
 
@@ -732,6 +751,9 @@ pub async fn ensure_base(
 
     ensure_vanilla(app, state, settings, game_version, task).await?;
 
+    if task.is_some_and(|task| task.cancelled()) {
+        return Err("已取消导入".to_owned());
+    }
     match wanted {
         Some((kind, version)) => {
             if let Some(task) = task {
@@ -741,7 +763,13 @@ pub async fn ensure_base(
                 );
             }
             let mirror = Mirror::from_settings(settings);
-            loader::install(http, &mirror, settings, &kind, game_version, &version, None).await
+            let installed =
+                loader::install(http, &mirror, settings, &kind, game_version, &version, None)
+                    .await?;
+            if task.is_some_and(|task| task.cancelled()) {
+                return Err("已取消导入".to_owned());
+            }
+            Ok(installed)
         }
         None => Ok(game_version.to_owned()),
     }
@@ -846,8 +874,7 @@ async fn import_mrpack(
         &task, &report, http, settings, path, &plan, &target, icon_url,
     )
     .await;
-    settle_import(&task, &report, &target, created, &outcome).await;
-    outcome
+    settle_import(&task, &report, &target, created, &outcome).await
 }
 
 async fn run_mrpack(
@@ -1069,8 +1096,7 @@ async fn import_curseforge(
         &task, &report, http, settings, path, &pack, &target, &key, icon_url,
     )
     .await;
-    settle_import(&task, &report, &target, created, &outcome).await;
-    outcome
+    settle_import(&task, &report, &target, created, &outcome).await
 }
 
 async fn run_curseforge(
@@ -1213,6 +1239,9 @@ fn extract_overrides(
 
     for index in 0..archive.len() {
         if let Some(task) = task {
+            if task.cancelled() {
+                return Err("已取消导入".to_owned());
+            }
             task.advance_files(1);
         }
         let mut entry = archive
@@ -1244,6 +1273,9 @@ fn extract_overrides(
         written += 1;
     }
 
+    if task.is_some_and(|task| task.cancelled()) {
+        return Err("已取消导入".to_owned());
+    }
     Ok(written)
 }
 

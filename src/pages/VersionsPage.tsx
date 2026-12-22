@@ -1873,7 +1873,7 @@ export function VersionsPage({
   const TAB_GROUPS: { title: string; ids: Tab[] }[] = [
     { title: "实例", ids: ["overview", "settings"] },
     { title: "资源", ids: ["mods", "resourcepacks", "shaders", "datapacks", "worlds"] },
-    { title: "其他", ids: ["logs"] },
+    { title: "其他", ids: ["gameconfig", "logs"] },
   ];
 
   const tabMeta = (id: Tab) => TABS.find((entry) => entry.id === id) ?? TABS[0];

@@ -8,9 +8,9 @@ use std::{
 #[cfg(target_os = "windows")]
 use std::fmt::Write as _;
 
+use md5::{Digest, Md5};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use sha1::{Digest, Sha1};
 
 const CLIENT_ID: &str = "00000000402b5328";
 const LOGIN_BASE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
@@ -418,10 +418,10 @@ pub fn save(store: &AccountStore) -> Result<(), String> {
 }
 
 pub fn offline_uuid(username: &str) -> String {
-    let mut hasher = Sha1::new();
+    // Java UUID.nameUUIDFromBytes 使用 MD5（不是 SHA-1），随后设置 version 3 / RFC 4122 variant。
+    let mut hasher = Md5::new();
     hasher.update(format!("OfflinePlayer:{username}").as_bytes());
     let mut bytes = hasher.finalize().to_vec();
-    bytes.truncate(16);
     bytes[6] = (bytes[6] & 0x0f) | 0x30;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let hex = bytes
@@ -1443,5 +1443,20 @@ mod tests {
             unprotect_secret(&first).expect("unprotect"),
             "secret-value".to_owned()
         );
+    }
+
+    #[test]
+    fn offline_uuid_matches_java_name_uuid_from_bytes_vectors() {
+        // Java: UUID.nameUUIDFromBytes("OfflinePlayer:Player".getBytes(UTF_8))
+        assert_eq!(
+            offline_uuid("Player"),
+            "a01e3843-e521-3998-958a-f459800e4d11"
+        );
+        assert_eq!(
+            offline("Steve").info.uuid,
+            offline_uuid("Steve"),
+            "离线账户构造必须使用同一标准算法"
+        );
+        assert_ne!(offline_uuid("Player"), offline_uuid("player"));
     }
 }

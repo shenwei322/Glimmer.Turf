@@ -11,6 +11,7 @@ use crate::{
     analysis,
     curseforge::{self, CurseForgeDetail, CurseForgeFile, CurseForgeHit},
     download::{self, InstalledVersion, ManifestView, TaskProgress},
+    game_settings::{self, LanServer, OptionEntry, ServerEntry},
     instance::{self, InstanceOverview, InstanceResources},
     java::{self, JavaEntry},
     launch::{self, GameStatus},
@@ -28,6 +29,120 @@ fn settings_of(state: &State<'_, AppState>) -> Settings {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clone()
+}
+
+// ---------------------------------------------------------------------------
+// 游戏配置（options.txt / servers.dat / LAN 世界发现）
+// ---------------------------------------------------------------------------
+
+fn game_root_of(state: &State<'_, AppState>, version_id: Option<&str>) -> Result<PathBuf, String> {
+    let game_dir = PathBuf::from(settings_of(state).game_dir);
+    match version_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(id) => {
+            if id.contains('/') || id.contains('\\') || id == "." || id == ".." {
+                return Err("实例名无效".to_owned());
+            }
+            let instance = game_dir.join("versions").join(id);
+            if !instance.is_dir() {
+                return Err(format!("实例不存在：{id}"));
+            }
+            Ok(instance::game_root(&game_dir, id).unwrap_or(game_dir))
+        }
+        None => Ok(game_dir),
+    }
+}
+
+fn options_path(state: &State<'_, AppState>, version_id: Option<&str>) -> Result<PathBuf, String> {
+    Ok(game_root_of(state, version_id)?.join(game_settings::OPTIONS_FILE_NAME))
+}
+
+#[tauri::command]
+pub fn read_game_options(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+) -> Result<Vec<OptionEntry>, String> {
+    let path = options_path(&state, version_id.as_deref())?;
+    let options = game_settings::load_options(&path).map_err(|error| error.to_string())?;
+    Ok(options.entries())
+}
+
+#[tauri::command]
+pub fn get_game_option(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    key: String,
+) -> Result<Option<String>, String> {
+    let path = options_path(&state, version_id.as_deref())?;
+    game_settings::get_option(&path, &key).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn set_game_option(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    key: String,
+    value: String,
+) -> Result<Option<String>, String> {
+    let path = options_path(&state, version_id.as_deref())?;
+    game_settings::set_option(&path, &key, &value).map_err(|error| error.to_string())
+}
+
+fn servers_path(state: &State<'_, AppState>, version_id: Option<&str>) -> Result<PathBuf, String> {
+    Ok(game_root_of(state, version_id)?.join(game_settings::SERVERS_FILE_NAME))
+}
+
+#[tauri::command]
+pub fn list_game_servers(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+) -> Result<Vec<ServerEntry>, String> {
+    let path = servers_path(&state, version_id.as_deref())?;
+    let file = game_settings::ServersFile::load(&path).map_err(|error| error.to_string())?;
+    Ok(file.servers().to_vec())
+}
+
+#[tauri::command]
+pub fn add_game_server(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    server: ServerEntry,
+) -> Result<Vec<ServerEntry>, String> {
+    if server.address.trim().is_empty() {
+        return Err("服务器地址不能为空".to_owned());
+    }
+    let path = servers_path(&state, version_id.as_deref())?;
+    let mut file = game_settings::ServersFile::load(&path).map_err(|error| error.to_string())?;
+    let mut normalized = server;
+    normalized.address = normalized.address.trim().to_owned();
+    if normalized.name.trim().is_empty() {
+        normalized.name = normalized.address.clone();
+    }
+    file.add_or_update(normalized);
+    file.save(&path).map_err(|error| error.to_string())?;
+    Ok(file.servers().to_vec())
+}
+
+#[tauri::command]
+pub fn remove_game_server(
+    state: State<'_, AppState>,
+    version_id: Option<String>,
+    address: String,
+) -> Result<Vec<ServerEntry>, String> {
+    let path = servers_path(&state, version_id.as_deref())?;
+    let mut file = game_settings::ServersFile::load(&path).map_err(|error| error.to_string())?;
+    if file.remove(address.trim()) {
+        file.save(&path).map_err(|error| error.to_string())?;
+    }
+    Ok(file.servers().to_vec())
+}
+
+#[tauri::command]
+pub async fn discover_lan_worlds(timeout_ms: Option<u64>) -> Result<Vec<LanServer>, String> {
+    let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(2500).clamp(200, 10_000));
+    tauri::async_runtime::spawn_blocking(move || game_settings::discover_lan_servers(timeout))
+        .await
+        .map_err(|error| format!("局域网扫描任务失败：{error}"))?
+        .map_err(|error| format!("局域网扫描失败：{error}"))
 }
 
 fn ensure_instance_idle(
@@ -761,7 +876,7 @@ pub async fn install_loader(
     let settings = settings_of(&state);
     let http = state.http.clone();
     let mirror = Mirror::from_settings(&settings);
-    let version_id = crate::loader::install(
+    let version_id = crate::loader::install_with_isolation(
         &http,
         &mirror,
         &settings,
@@ -769,6 +884,7 @@ pub async fn install_loader(
         &game_version,
         &loader_version,
         instance_name.as_deref(),
+        isolated.unwrap_or(true),
     )
     .await?;
     crate::instance::set_isolated(
@@ -777,6 +893,29 @@ pub async fn install_loader(
         isolated.unwrap_or(true),
     )?;
     Ok(version_id)
+}
+
+#[tauri::command]
+pub fn start_install_loader(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    loader: String,
+    game_version: String,
+    loader_version: String,
+    instance_name: Option<String>,
+    isolated: Option<bool>,
+) -> Result<String, String> {
+    download::start_loader(
+        &app,
+        &state,
+        crate::loader::InstallSpec {
+            loader,
+            game_version,
+            loader_version,
+            instance_name,
+            isolated: isolated.unwrap_or(true),
+        },
+    )
 }
 
 #[tauri::command]

@@ -1,9 +1,11 @@
-export type Loader = "Vanilla" | "Fabric" | "Forge";
+export type Loader = "Vanilla" | "Fabric" | "Forge" | "OptiFine" | "LiteLoader";
 
 export const loaderLabel: Record<Loader, string> = {
   Vanilla: "原版",
   Fabric: "Fabric",
   Forge: "Forge",
+  OptiFine: "OptiFine",
+  LiteLoader: "LiteLoader",
 };
 
 export interface Account {

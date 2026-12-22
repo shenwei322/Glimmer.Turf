@@ -5,6 +5,7 @@ mod analysis;
 mod commands;
 mod curseforge;
 mod download;
+mod game_settings;
 mod instance;
 mod java;
 mod launch;
@@ -282,6 +283,14 @@ pub fn run() {
             commands::game_process_stats,
             commands::list_loader_versions,
             commands::install_loader,
+            commands::start_install_loader,
+            commands::read_game_options,
+            commands::get_game_option,
+            commands::set_game_option,
+            commands::list_game_servers,
+            commands::add_game_server,
+            commands::remove_game_server,
+            commands::discover_lan_worlds,
             commands::preview_modpack,
             commands::import_modpack,
             commands::install_modpack_url,

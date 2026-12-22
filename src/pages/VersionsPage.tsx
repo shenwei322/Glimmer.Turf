@@ -62,6 +62,7 @@ import {
   type ResourceFile,
 } from "../lib/download";
 import { type Loader, type RunningGame } from "../data";
+import type { GameOptionEntry, GameServerEntry, LanWorld } from "../lib/download";
 
 type Tab =
   | "overview"
@@ -71,7 +72,8 @@ type Tab =
   | "datapacks"
   | "worlds"
   | "logs"
-  | "settings";
+  | "settings"
+  | "gameconfig";
 
 const TABS: { id: Tab; label: string; Icon: typeof Layers }[] = [
   { id: "overview", label: "概览", Icon: Layers },
@@ -81,6 +83,7 @@ const TABS: { id: Tab; label: string; Icon: typeof Layers }[] = [
   { id: "shaders", label: "光影", Icon: Image },
   { id: "datapacks", label: "数据包", Icon: Database },
   { id: "worlds", label: "存档", Icon: Globe2 },
+  { id: "gameconfig", label: "游戏配置", Icon: RefreshCw },
   { id: "logs", label: "日志", Icon: FileText },
 ];
 
@@ -252,6 +255,14 @@ export function VersionsPage({
     javaPath: "",
     javaArgs: "",
   });
+  const [optionForm, setOptionForm] = useState<{ key: string; value: string }>({ key: "", value: "" });
+  const [optionFilter, setOptionFilter] = useState("");
+  const [serverForm, setServerForm] = useState({ name: "", address: "" });
+  const [gameOptions, setGameOptions] = useState<GameOptionEntry[]>([]);
+  const [gameServers, setGameServers] = useState<GameServerEntry[]>([]);
+  const [lanWorlds, setLanWorlds] = useState<LanWorld[]>([]);
+  const [configBusy, setConfigBusy] = useState(false);
+  const configSeq = useRef(0);
   const [resources, setResources] = useState<InstanceResources>(EMPTY);
   const [analysis, setAnalysis] = useState<LogAnalysis | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
@@ -416,6 +427,23 @@ export function VersionsPage({
       });
     return () => {
       disposed = true;
+    };
+  }, [currentId, tab, onToast]);
+
+  useEffect(() => {
+    if (!currentId || tab !== "gameconfig") return;
+    const request = ++configSeq.current;
+    Promise.all([downloadApi.readGameOptions(currentId), downloadApi.listGameServers(currentId)])
+      .then(([options, servers]) => {
+        if (request !== configSeq.current) return;
+        setGameOptions(options);
+        setGameServers(servers);
+      })
+      .catch((error) => {
+        if (request === configSeq.current) onToast(errorText(error));
+      });
+    return () => {
+      configSeq.current += 1;
     };
   }, [currentId, tab, onToast]);
 
@@ -1281,6 +1309,218 @@ export function VersionsPage({
               )}
             </Modal>
           </>
+        );
+      case "gameconfig":
+        return (
+          <section className="inst-settings">
+            <div className="inst-settings-group">
+              <div className="inst-settings-title">options.txt 游戏选项</div>
+              <p className="setting-note">
+                读取并原子写回当前实例的 options.txt；保留注释、未知键与原始顺序。修改通常在下一次启动游戏时生效。
+              </p>
+              <div className="inst-config-row">
+                <input
+                  className="input"
+                  placeholder="搜索选项键…"
+                  value={optionFilter}
+                  onChange={(event) => setOptionFilter(event.target.value)}
+                  aria-label="搜索游戏选项"
+                />
+              </div>
+              <div className="inst-config-list">
+                {gameOptions
+                  .filter((entry) => entry.key.toLowerCase().includes(optionFilter.trim().toLowerCase()))
+                  .map((entry) => (
+                    <label key={entry.key} className="inst-config-row">
+                      <span className="inst-config-key">{entry.key}</span>
+                      <input
+                        className="input"
+                        defaultValue={entry.value}
+                        onBlur={(event) => {
+                          const next = event.target.value;
+                          if (next === entry.value || configBusy) return;
+                          setConfigBusy(true);
+                          downloadApi
+                            .setGameOption(currentId, entry.key, next)
+                            .then(() => {
+                              setGameOptions((previous) =>
+                                previous.map((item) =>
+                                  item.key === entry.key ? { ...item, value: next } : item
+                                )
+                              );
+                              onToast(`已保存 ${entry.key}`);
+                            })
+                            .catch((error) => {
+                              event.target.value = entry.value;
+                              onToast(errorText(error));
+                            })
+                            .finally(() => setConfigBusy(false));
+                        }}
+                        aria-label={`选项 ${entry.key}`}
+                      />
+                    </label>
+                  ))}
+                {gameOptions.length === 0 && (
+                  <div className="empty">当前实例尚未生成 options.txt；启动一次游戏后会出现在这里。</div>
+                )}
+              </div>
+              <div className="inst-config-row">
+                <input
+                  className="input"
+                  placeholder="新选项键（如 fov）"
+                  value={optionForm.key}
+                  onChange={(event) => setOptionForm((form) => ({ ...form, key: event.target.value }))}
+                  aria-label="新选项键"
+                />
+                <input
+                  className="input"
+                  placeholder="值（如 0.75）"
+                  value={optionForm.value}
+                  onChange={(event) => setOptionForm((form) => ({ ...form, value: event.target.value }))}
+                  aria-label="新选项值"
+                />
+                <button
+                  type="button"
+                  className="btn outline"
+                  disabled={configBusy || !optionForm.key.trim()}
+                  onClick={() => {
+                    const key = optionForm.key.trim();
+                    const value = optionForm.value;
+                    setConfigBusy(true);
+                    downloadApi
+                      .setGameOption(currentId, key, value)
+                      .then(() => {
+                        setGameOptions((previous) => {
+                          const exists = previous.some((entry) => entry.key === key);
+                          return exists
+                            ? previous.map((entry) => (entry.key === key ? { ...entry, value } : entry))
+                            : [...previous, { key, value }];
+                        });
+                        setOptionForm({ key: "", value: "" });
+                        onToast(`已保存 ${key}`);
+                      })
+                      .catch((error) => onToast(errorText(error)))
+                      .finally(() => setConfigBusy(false));
+                  }}
+                >
+                  写入选项
+                </button>
+              </div>
+            </div>
+
+            <div className="inst-settings-group">
+              <div className="inst-settings-title">servers.dat 服务器列表</div>
+              <p className="setting-note">
+                直接编辑原版服务器的 GZIP NBT 列表；保留未知根字段与条目字段。添加或更新按地址匹配，重复地址只更新第一条。
+              </p>
+              <div className="inst-config-list">
+                {gameServers.map((server) => (
+                  <div key={server.address} className="inst-config-row">
+                    <span className="inst-config-key">{server.name || server.address}</span>
+                    <span className="inst-config-address">{server.address}</span>
+                    <button
+                      type="button"
+                      className="btn outline"
+                      disabled={configBusy}
+                      onClick={() => {
+                        setConfigBusy(true);
+                        downloadApi
+                          .removeGameServer(currentId, server.address)
+                          .then((next) => {
+                            setGameServers(next);
+                            onToast(`已移除 ${server.address}`);
+                          })
+                          .catch((error) => onToast(errorText(error)))
+                          .finally(() => setConfigBusy(false));
+                      }}
+                    >
+                      移除
+                    </button>
+                  </div>
+                ))}
+                {gameServers.length === 0 && <div className="empty">还没有保存的服务器</div>}
+              </div>
+              <div className="inst-config-row">
+                <input
+                  className="input"
+                  placeholder="服务器名称"
+                  value={serverForm.name}
+                  onChange={(event) => setServerForm((form) => ({ ...form, name: event.target.value }))}
+                  aria-label="服务器名称"
+                />
+                <input
+                  className="input"
+                  placeholder="地址，例如 mc.example.com:25565"
+                  value={serverForm.address}
+                  onChange={(event) => setServerForm((form) => ({ ...form, address: event.target.value }))}
+                  aria-label="服务器地址"
+                />
+                <button
+                  type="button"
+                  className="btn outline"
+                  disabled={configBusy || !serverForm.address.trim()}
+                  onClick={() => {
+                    const address = serverForm.address.trim();
+                    const name = serverForm.name.trim() || address;
+                    setConfigBusy(true);
+                    downloadApi
+                      .addGameServer(currentId, {
+                        name,
+                        address,
+                        icon: null,
+                        acceptTextures: false,
+                        hidden: null,
+                      })
+                      .then((next) => {
+                        setGameServers(next);
+                        setServerForm({ name: "", address: "" });
+                        onToast(`已保存 ${name}`);
+                      })
+                      .catch((error) => onToast(errorText(error)))
+                      .finally(() => setConfigBusy(false));
+                  }}
+                >
+                  添加服务器
+                </button>
+              </div>
+            </div>
+
+            <div className="inst-settings-group">
+              <div className="inst-settings-title">局域网世界发现</div>
+              <p className="setting-note">
+                监听 Minecraft 局域网组播公告（224.0.0.0:4445），仅本机同网段发现，不修改任何配置。
+              </p>
+              <div className="inst-config-row">
+                <button
+                  type="button"
+                  className="btn outline"
+                  disabled={configBusy}
+                  onClick={() => {
+                    setConfigBusy(true);
+                    downloadApi
+                      .discoverLanWorlds(2500)
+                      .then((worlds) => {
+                        setLanWorlds(worlds);
+                        onToast(worlds.length ? `发现 ${worlds.length} 个局域网世界` : "未发现局域网世界");
+                      })
+                      .catch((error) => onToast(errorText(error)))
+                      .finally(() => setConfigBusy(false));
+                  }}
+                >
+                  扫描局域网世界
+                </button>
+              </div>
+              <div className="inst-config-list">
+                {lanWorlds.map((world) => (
+                  <div key={`${world.address}:${world.port}`} className="inst-config-row">
+                    <span className="inst-config-key">{world.motd || "未命名世界"}</span>
+                    <span className="inst-config-address">{world.displayAddress}</span>
+                  </div>
+                ))}
+                {lanWorlds.length === 0 && <div className="empty">尚未扫描到局域网世界</div>}
+              </div>
+            </div>
+          </section>
         );
       case "settings":
         return (

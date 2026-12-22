@@ -15,6 +15,7 @@ const PHASE_LABEL: Record<TaskPhase, string> = {
   download: "下载",
   extract: "解压",
   natives: "解压",
+  install: "安装",
   done: "完成",
   error: "失败",
   paused: "暂停",
@@ -27,13 +28,14 @@ const ORDER: Record<TaskPhase, number> = {
   download: 0,
   extract: 0,
   natives: 0,
+  install: 0,
   paused: 1,
   error: 2,
   done: 3,
   cancelled: 3,
 };
 
-const ACTIVE: TaskPhase[] = ["prepare", "resolve", "download", "extract", "natives"];
+const ACTIVE: TaskPhase[] = ["prepare", "resolve", "download", "extract", "natives", "install"];
 
 interface DownloadQueueProps {
   tasks: TaskProgress[];

@@ -15,7 +15,7 @@ use tauri::Emitter;
 
 use crate::{account::LaunchAccount, java, settings::Settings};
 
-mod args;
+pub(crate) mod args;
 mod pipeline;
 
 #[cfg(target_os = "windows")]

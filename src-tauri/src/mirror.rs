@@ -123,7 +123,7 @@ impl Mirror {
         }
 
         match source {
-            Source::Url(url) => url.clone(),
+            Source::Url(url) => rewrite_known_url(url, &self.base),
             Source::VersionJson { id, .. } => format!("{}/version/{id}/json", self.base),
             Source::Client { id, .. } => format!("{}/version/{id}/client", self.base),
             Source::Maven { path } => format!("{}/maven/{path}", self.base),
@@ -132,6 +132,30 @@ impl Mirror {
             Source::AssetIndex { official } => rebase_host(official, &self.base),
         }
     }
+}
+
+fn rewrite_known_url(url: &str, base: &str) -> String {
+    const NEOFORGE_RELEASES: &str = "https://maven.neoforged.net/releases/";
+    if let Some(rest) = url.strip_prefix(NEOFORGE_RELEASES) {
+        return if base == DEFAULT_BMCLAPI {
+            format!("https://neoforged.forgecdn.net/releases/{rest}")
+        } else {
+            format!("{base}/maven/{rest}")
+        };
+    }
+    const PREFIXES: [(&str, &str); 5] = [
+        ("https://maven.minecraftforge.net/", "maven/"),
+        ("https://files.minecraftforge.net/maven/", "maven/"),
+        ("https://maven.fabricmc.net/", "maven/"),
+        ("https://libraries.minecraft.net/", "maven/"),
+        ("https://repo.maven.apache.org/maven2/", "maven/"),
+    ];
+    for (prefix, replacement) in PREFIXES {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return format!("{base}/{replacement}{rest}");
+        }
+    }
+    url.to_owned()
 }
 
 fn rebase_host(url: &str, base: &str) -> String {
@@ -263,6 +287,26 @@ mod tests {
 
         let manual = settings("official", "");
         assert_eq!(Mirror::from_settings(&manual).kind, MirrorKind::Official);
+    }
+
+    #[test]
+    fn resolve_rewrites_loader_maven_urls_only_on_mirrors() {
+        let settings = settings("bmclapi", "");
+        let mirror = Mirror::from_settings(&settings);
+        let forge = "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.0/forge-1.20.1-47.4.0-installer.jar";
+        assert_eq!(
+            mirror.resolve(&Source::Url(forge.to_owned())),
+            "https://bmclapi2.bangbang93.com/maven/net/minecraftforge/forge/1.20.1-47.4.0/forge-1.20.1-47.4.0-installer.jar"
+        );
+        let nf = "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.72/neoforge-21.1.72-installer.jar";
+        assert!(mirror
+            .resolve(&Source::Url(nf.to_owned()))
+            .starts_with("https://neoforged.forgecdn.net/releases/net/neoforged/neoforge/"));
+        let mod_url = "https://cdn.modrinth.com/data/abc/file.jar";
+        assert_eq!(mirror.resolve(&Source::Url(mod_url.to_owned())), mod_url);
+
+        let official = Mirror::of_kind(MirrorKind::Official, &settings);
+        assert_eq!(official.resolve(&Source::Url(forge.to_owned())), forge);
     }
 
     #[test]

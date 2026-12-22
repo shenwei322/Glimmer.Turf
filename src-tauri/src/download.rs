@@ -142,6 +142,7 @@ pub struct TaskHandle {
     cleanup_dir: Mutex<Option<PathBuf>>,
     /// 修复任务复用同一安装管线，但恢复时应回到补全流程。
     repair: AtomicBool,
+    loader_install: Mutex<Option<crate::loader::InstallSpec>>,
     phase: Mutex<(String, String, String)>,
     notify: tokio::sync::Notify,
 }
@@ -177,6 +178,7 @@ impl TaskHandle {
             finished: tokio::sync::Notify::new(),
             cleanup_dir: Mutex::new(None),
             repair: AtomicBool::new(false),
+            loader_install: Mutex::new(None),
             phase: Mutex::new((
                 "prepare".to_owned(),
                 "正在获取版本信息".to_owned(),
@@ -255,6 +257,12 @@ impl TaskHandle {
             finished: tokio::sync::Notify::new(),
             cleanup_dir: Mutex::new(cleanup_dir),
             repair: AtomicBool::new(self.repair.load(Ordering::SeqCst)),
+            loader_install: Mutex::new(
+                self.loader_install
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone(),
+            ),
             phase: Mutex::new(("prepare".to_owned(), "正在准备".to_owned(), String::new())),
             notify: tokio::sync::Notify::new(),
         }
@@ -330,6 +338,14 @@ impl TaskHandle {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.flag() == CANCEL
+    }
+
+    pub(crate) fn is_paused(&self) -> bool {
+        self.flag() == PAUSE
+    }
+
+    pub(crate) fn wants_run(&self) -> bool {
+        self.flag() == RUN
     }
 
     pub fn set_totals(&self, bytes: u64, files: u32) {
@@ -498,6 +514,56 @@ pub fn start_named(
 
     spawn_run(app, state, task, settings);
     Ok(())
+}
+
+pub fn start_loader(
+    app: &AppHandle,
+    state: &AppState,
+    spec: crate::loader::InstallSpec,
+) -> Result<String, String> {
+    let kind = crate::loader::LoaderKind::parse(&spec.loader)?;
+    let instance_id = match spec.instance_name.as_deref() {
+        Some(name) if !name.trim().is_empty() => sanitize_instance(name)?,
+        _ => sanitize_instance(&crate::loader::default_instance_id(
+            kind,
+            &spec.game_version,
+            &spec.loader_version,
+        ))?,
+    };
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
+    if tasks
+        .get(&instance_id)
+        .is_some_and(|task| task.blocks_reuse())
+    {
+        return Err(format!("实例 {instance_id} 正在处理中"));
+    }
+    let task = Arc::new(TaskHandle::named(&spec.game_version, &instance_id));
+    task.isolated.store(spec.isolated, Ordering::SeqCst);
+    let instance_dir = Path::new(&settings.game_dir)
+        .join("versions")
+        .join(&instance_id);
+    if !instance_dir.exists() {
+        task.created_dir.store(true, Ordering::SeqCst);
+    }
+    *task.cleanup_dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(instance_dir);
+    *task
+        .loader_install
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(crate::loader::InstallSpec {
+        instance_name: Some(instance_id.clone()),
+        ..spec
+    });
+    task.begin_run();
+    tasks.insert(instance_id.clone(), task.clone());
+    drop(tasks);
+
+    spawn_run(app, state, task, settings);
+    Ok(instance_id)
 }
 
 pub async fn resume(app: &AppHandle, state: &AppState, task_id: &str) -> Result<(), String> {
@@ -1003,27 +1069,45 @@ pub fn libraries_of(version_json: &Path) -> Result<Vec<LibraryJob>, String> {
                 .get("url")
                 .and_then(|value| value.as_str())
                 .unwrap_or_default();
-            if url.is_empty() {
+            if !url.is_empty() {
+                jobs.push(LibraryJob {
+                    path,
+                    url: url.to_owned(),
+                    size: artifact
+                        .get("size")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0),
+                    sha1: artifact
+                        .get("sha1")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                });
                 continue;
             }
-            jobs.push(LibraryJob {
-                path,
-                url: url.to_owned(),
-                size: artifact
-                    .get("size")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0),
-                sha1: artifact
-                    .get("sha1")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-            });
-            continue;
         }
 
         let Some(name) = library.get("name").and_then(|value| value.as_str()) else {
             continue;
+        };
+        let classifier = library
+            .get("natives")
+            .and_then(|value| value.as_object())
+            .and_then(|map| map.get(os_name()))
+            .and_then(|value| value.as_str())
+            .map(|value| {
+                value.replace(
+                    "${arch}",
+                    if cfg!(target_pointer_width = "64") {
+                        "64"
+                    } else {
+                        "32"
+                    },
+                )
+            });
+        let path = match classifier {
+            Some(classifier) => maven_path_with_classifier(name, &classifier),
+            None => maven_path(name),
         };
         let base = library
             .get("url")
@@ -1031,8 +1115,8 @@ pub fn libraries_of(version_json: &Path) -> Result<Vec<LibraryJob>, String> {
             .unwrap_or("https://libraries.minecraft.net/");
         let base = base.trim_end_matches('/');
         jobs.push(LibraryJob {
-            path: maven_path(name),
-            url: format!("{base}/{}", maven_path(name)),
+            url: format!("{base}/{path}"),
+            path,
             size: library
                 .get("size")
                 .and_then(|value| value.as_u64())
@@ -1056,7 +1140,8 @@ pub async fn download_libraries(
 ) -> Result<(), String> {
     let libraries_dir = PathBuf::from(&settings.game_dir).join("libraries");
     let total: u64 = jobs.iter().map(|job| job.size).sum();
-    task.set_totals(total, jobs.len() as u32);
+    let file_count = jobs.len() as u32;
+    task.restart_phase("download", "正在下载加载器依赖", total, file_count);
     let concurrency = settings.connections.max(1) as usize;
     let verify = settings.verify_files;
     let limits = transfer::Limits::new(settings.connections);
@@ -1081,14 +1166,25 @@ pub async fn download_libraries(
     .collect::<Vec<Result<(), JobError>>>()
     .await;
 
-    let failures: Vec<String> = results
-        .into_iter()
-        .filter_map(|result| match result {
-            Ok(()) => None,
-            Err(JobError::Failed(message)) => Some(message),
-            Err(JobError::Aborted) => None,
-        })
-        .collect();
+    let mut failures: Vec<String> = Vec::new();
+    let mut aborted = false;
+    for result in results {
+        match result {
+            Ok(()) => {}
+            Err(JobError::Failed(message)) => failures.push(message),
+            Err(JobError::Aborted) => aborted = true,
+        }
+    }
+
+    if aborted {
+        return Err(if task.cancelled() {
+            "已取消".to_owned()
+        } else if task.is_paused() {
+            "已暂停".to_owned()
+        } else {
+            "加载器依赖下载已中止".to_owned()
+        });
+    }
 
     if failures.is_empty() {
         Ok(())
@@ -1101,12 +1197,91 @@ pub async fn download_libraries(
     }
 }
 
+pub(crate) fn interrupted_reason(task: &TaskHandle) -> &'static str {
+    if task.cancelled() {
+        "已取消"
+    } else if task.is_paused() {
+        "已暂停"
+    } else {
+        "安装已中止"
+    }
+}
+
+pub(crate) async fn download_jobs_with_task(
+    http: &reqwest::Client,
+    mirror: &Mirror,
+    settings: &Settings,
+    task: &Arc<TaskHandle>,
+    jobs: Vec<Job>,
+    message: &str,
+) -> Result<(), String> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let total: u64 = jobs.iter().map(|job| job.size).sum();
+    let file_count = jobs.len() as u32;
+    task.restart_phase("download", message, total, file_count);
+
+    let concurrency = settings.connections.max(1) as usize;
+    let verify = settings.verify_files;
+    let limits = transfer::Limits::new(settings.connections);
+    let results = stream::iter(jobs.into_iter().map(|job| {
+        let http = http.clone();
+        let mirror = mirror.clone();
+        let task = task.clone();
+        let limits = limits.clone();
+        async move { download_job(&http, &mirror, &task, &job, verify, &limits).await }
+    }))
+    .buffer_unordered(concurrency)
+    .collect::<Vec<Result<(), JobError>>>()
+    .await;
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut aborted = false;
+    for result in results {
+        match result {
+            Ok(()) => {}
+            Err(JobError::Failed(message)) => failures.push(message),
+            Err(JobError::Aborted) => aborted = true,
+        }
+    }
+    if aborted {
+        return Err(interrupted_reason(task).to_owned());
+    }
+    if let Some(first) = failures.first() {
+        return Err(format!("{} 个文件下载失败：{}", failures.len(), first));
+    }
+    Ok(())
+}
+
 async fn run_install(
     app: AppHandle,
     http: reqwest::Client,
     settings: Settings,
     task: Arc<TaskHandle>,
 ) -> Result<(), String> {
+    let loader_spec = task
+        .loader_install
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(spec) = loader_spec {
+        let result = crate::loader::install_task(http, settings, spec, task.clone()).await;
+        if result.is_err()
+            && task.created_dir.load(Ordering::SeqCst)
+            && matches!(task.flag(), RUN | CANCEL)
+        {
+            let dir = task
+                .cleanup_dir
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(dir) = dir {
+                let _ = fs::remove_dir_all(dir).await;
+            }
+        }
+        return result.map(|_| ());
+    }
     let mirror = Mirror::from_settings(&settings);
     let game_dir = PathBuf::from(&settings.game_dir);
 
@@ -1250,7 +1425,8 @@ pub async fn download_job(
         attempt += 1;
         // 首次走配置的下载源，重试切回官方源，避免镜像单点异常拖死整个安装。
         let active = if attempt >= 2 { &official } else { mirror };
-        match transfer::fetch(http, &active.resolve(&job.source), job, task, limits).await {
+        let url = route_download_url(active.resolve(&job.source));
+        match transfer::fetch(http, &url, job, task, limits).await {
             Ok(()) => {
                 task.done_files.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
@@ -1267,6 +1443,14 @@ pub async fn download_job(
                 tokio::time::sleep(Duration::from_millis(600 * attempt)).await;
             }
         }
+    }
+}
+
+fn route_download_url(url: String) -> String {
+    const NEOFORGE_RELEASES: &str = "https://maven.neoforged.net/releases/";
+    match url.strip_prefix(NEOFORGE_RELEASES) {
+        Some(rest) => format!("https://neoforged.forgecdn.net/releases/{rest}"),
+        None => url,
     }
 }
 
@@ -1671,6 +1855,14 @@ fn maven_path(name: &str) -> String {
         None => format!("{artifact}-{version}.jar"),
     };
     format!("{}/{artifact}/{version}/{file}", group.replace('.', "/"))
+}
+
+fn maven_path_with_classifier(name: &str, classifier: &str) -> String {
+    let base = maven_path(name);
+    match base.strip_suffix(".jar") {
+        Some(stem) => format!("{stem}-{classifier}.jar"),
+        None => base,
+    }
 }
 
 pub async fn fetch_manifest(
@@ -2331,7 +2523,12 @@ pub(crate) fn loader_of(game_dir: &Path, id: &str, json: &serde_json::Value) -> 
     }
 
     let probe = probe.to_lowercase();
-    if probe.contains("neoforge") {
+    // 名称/库坐标里 LiteLoader 可能同时出现 launchwrapper 等通用词；顺序与前端 toLoader 对齐。
+    if probe.contains("optifine") {
+        "OptiFine".to_owned()
+    } else if probe.contains("liteloader") {
+        "LiteLoader".to_owned()
+    } else if probe.contains("neoforge") {
         "NeoForge".to_owned()
     } else if probe.contains("fabric") {
         "Fabric".to_owned()
@@ -2433,6 +2630,25 @@ mod tests {
         assert_eq!(
             loader_of(std::path::Path::new("."), "生存服", &vanilla),
             "原版"
+        );
+
+        let optifine: serde_json::Value = serde_json::json!({
+            "id": "1.12.2-OptiFine_HD_U_C5",
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "libraries": [{ "name": "optifine:OptiFine:1.12.2_HD_U_C5" }]
+        });
+        assert_eq!(
+            loader_of(std::path::Path::new("."), "光影实例", &optifine),
+            "OptiFine"
+        );
+        let liteloader: serde_json::Value = serde_json::json!({
+            "id": "1.12.2-LiteLoader-1.12.2-SNAPSHOT",
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "libraries": [{ "name": "com.mumfrey:liteloader:1.12.2-SNAPSHOT" }]
+        });
+        assert_eq!(
+            loader_of(std::path::Path::new("."), "轻量实例", &liteloader),
+            "LiteLoader"
         );
     }
 
@@ -2686,5 +2902,40 @@ mod tests {
         std::fs::write(target.join("foo.txt"), b"text").unwrap();
         assert_eq!(missing_native_files(&natives, &target).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn libraries_of_appends_native_classifier_for_profile_libraries() {
+        let dir = temp_case_dir("profile-native-classifier");
+        let path = dir.join("profile.json");
+        let library = serde_json::json!({
+            "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.18",
+            "url": "https://maven.legacyfabric.net/",
+            "natives": {
+                "linux": "natives-linux",
+                "osx": "natives-osx",
+                "windows": "natives-windows"
+            }
+        });
+        std::fs::write(
+            &path,
+            serde_json::json!({ "libraries": [library] }).to_string(),
+        )
+        .unwrap();
+        let jobs = libraries_of(&path).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let classifier = if cfg!(target_os = "windows") {
+            "natives-windows"
+        } else if cfg!(target_os = "macos") {
+            "natives-osx"
+        } else {
+            "natives-linux"
+        };
+        let rel = format!(
+            "org/lwjgl/lwjgl/lwjgl-platform/2.9.4+legacyfabric.18/lwjgl-platform-2.9.4+legacyfabric.18-{classifier}.jar"
+        );
+        assert_eq!(jobs[0].path, rel);
+        assert_eq!(jobs[0].url, format!("https://maven.legacyfabric.net/{rel}"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 # 文档索引
 
-最后更新：2026-12-21
+最后更新：2026-12-22
 
 ## 规则
 
@@ -9,6 +9,10 @@
 - [`AGENTS.md`](../AGENTS.md) — AI 代理唯一入口
 - [`rules/README.md`](../rules/README.md) — 规则索引与优先级
 - [`skills/turf-ui/SKILL.md`](../skills/turf-ui/SKILL.md) — UI 操作手册
+
+## 指南
+
+- [下载版本与安装加载器原理](guides/下载版本与安装加载器原理.md) — 后台任务编排、原版补全、加载器 Meta / installer / processors、前置模组与镜像回退在本项目的落点
 
 ## 决策记录
 
@@ -38,6 +42,8 @@
 - [ADR-048：P2 阶段启动健壮性加固](decisions/ADR-048-P2阶段启动健壮性加固.md) — Java 短缓存与主动失效；引号感知 JVM 参数、GC 模板、官方 default-user-jvm 与日志配置；预检哈希/natives/账户就绪；日志轮转与有界尾部；旧隔离兼容；进程树终止并同步 Flint Core
 - [ADR-049：P3 阶段后端取消与进程树优雅收尾](decisions/ADR-049-P3阶段后端取消与进程树优雅收尾.md) — 补全取消调用后端 cancel；Windows 游戏进程加入独立 Job Object，先 WM_CLOSE 等待 2 秒再 TerminateJobObject/taskkill/直接终止回退，并同步 Flint Core
 - [ADR-050：P4 阶段发布前缺陷收口与实机验收](decisions/ADR-050-P4阶段发布前缺陷收口与实机验收.md) — 大文件分段跨度块对齐与防停滞；账户局部解密失败/损坏备份/原子写；启动中占位防并发；CurseForge SHA1 与长度校验；整合包取消优先；options.txt 与外部链接防护；installer SHA1；前端零警告与按需拆包；真实 Minecraft 26.3 启动/优雅停止/失败路径验收
+- [ADR-051：统一版本下载与加载器安装流水线](decisions/ADR-051-统一版本下载与加载器安装流水线.md) — 加载器安装登记为后台下载任务，缺少原版时同任务补全；Fabric/Quilt 自动安装前置，加载器 Meta、安装器与库支持镜像兜底，Forge/NeoForge processors 补依赖下载与实际输出校验
+- [ADR-052：Rust 内核生态补齐与正确性加固](decisions/ADR-052-Rust内核生态补齐与正确性加固.md) — 修正离线 UUID 为 MD5 规则；新增 options.txt/servers.dat 读写与 LAN 发现；OptiFine/LiteLoader 安装器、识别与下载中心入口；不引入 .NET 双运行时
 
 ## 结构与约定
 

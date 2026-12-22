@@ -16,7 +16,7 @@ pub(crate) struct InstallerBundle {
     /// `install_profile.json` 解析后的值
     pub(crate) profile: Value,
     /// `data/client.lzma` 的原始字节
-    pub(crate) client_lzma: Vec<u8>,
+    pub(crate) client_lzma: Option<Vec<u8>>,
 }
 
 fn open_installer(path: &Path) -> Result<ZipArchive<fs::File>, String> {
@@ -84,14 +84,38 @@ pub(crate) fn read_installer(path: &Path) -> Result<InstallerBundle, String> {
         Err(_) => Value::Null,
     };
 
-    let client_lzma = read_entry_bytes(&mut archive, "data/client.lzma")
-        .map_err(|error| format!("{error}（{}）", path.display()))?;
+    let client_lzma = match read_entry_bytes(&mut archive, "data/client.lzma") {
+        Ok(bytes) => Some(bytes),
+        Err(_) => None,
+    };
 
     Ok(InstallerBundle {
         version_json,
         profile,
         client_lzma,
     })
+}
+
+pub(crate) fn read_installer_entry(path: &Path, name: &str) -> Result<Vec<u8>, String> {
+    let mut archive = open_installer(path)?;
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|error| format!("读取安装器条目失败（{}）：{error}", path.display()))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let matches = entry.name().eq_ignore_ascii_case(name);
+        if !matches {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("读取 {name} 失败：{error}"))?;
+        return Ok(bytes);
+    }
+    Err(format!("安装器缺少 {name}（{}）", path.display()))
 }
 
 pub(crate) fn check_profile_name(
@@ -217,7 +241,10 @@ mod tests {
         let bundle = read_installer(&installer).expect("read");
         assert_eq!(bundle.profile["profile"], "forge");
         assert_eq!(bundle.version_json["id"], "1.20.1-forge-47.4.0");
-        assert_eq!(bundle.client_lzma, b"\x5d\x00\x00\x80\x00lzma-bytes");
+        assert_eq!(
+            bundle.client_lzma.as_deref(),
+            Some(&b"\x5d\x00\x00\x80\x00lzma-bytes"[..])
+        );
         cleanup(&dir);
     }
 
@@ -242,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn read_installer_missing_client_lzma() {
+    fn read_installer_missing_client_lzma_is_legacy_compatible() {
         let dir = temp_dir("no-lzma");
         fs::create_dir_all(&dir).unwrap();
         let installer = dir.join("no-lzma.jar");
@@ -250,8 +277,9 @@ mod tests {
             &installer,
             &[("install_profile.json", full_profile().as_bytes())],
         );
-        let error = read_installer(&installer).expect_err("should fail");
-        assert!(error.contains("data/client.lzma"), "{error}");
+        let bundle = read_installer(&installer).expect("read");
+        assert!(bundle.client_lzma.is_none());
+        assert_eq!(bundle.profile["profile"], "forge");
         cleanup(&dir);
     }
 

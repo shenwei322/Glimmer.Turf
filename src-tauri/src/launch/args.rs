@@ -173,6 +173,14 @@ pub(crate) fn build(
             },
         ),
         (
+            "${auth_session}",
+            if account.access_token.is_empty() {
+                "-".to_owned()
+            } else {
+                format!("token:{}:{}", account.access_token, account.uuid)
+            },
+        ),
+        (
             "${user_type}",
             if account.account_type == "微软账户" {
                 "msa".to_owned()
@@ -387,6 +395,31 @@ fn classpath(
                 .pointer("/downloads/artifact/path")
                 .and_then(Value::as_str)
                 .map(|value| value.to_owned())
+                .or_else(|| {
+                    let classifier = library
+                        .get("natives")
+                        .and_then(Value::as_object)
+                        .and_then(|map| map.get(os_name()))
+                        .and_then(Value::as_str)?
+                        .replace(
+                            "${arch}",
+                            if cfg!(target_pointer_width = "64") {
+                                "64"
+                            } else {
+                                "32"
+                            },
+                        );
+                    if let Some(path) = library
+                        .pointer(&format!("/downloads/classifiers/{classifier}/path"))
+                        .and_then(Value::as_str)
+                    {
+                        return Some(path.to_owned());
+                    }
+                    library
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|name| maven_path_with_classifier(name, &classifier))
+                })
                 .or_else(|| library.get("name").and_then(Value::as_str).map(maven_path));
             let Some(path) = path else {
                 continue;
@@ -432,6 +465,24 @@ fn maven_path(name: &str) -> String {
         version,
         file
     )
+}
+
+fn maven_path_with_classifier(name: &str, classifier: &str) -> String {
+    let base = maven_path(name);
+    match base.strip_suffix(".jar") {
+        Some(stem) => format!("{stem}-{classifier}.jar"),
+        None => base,
+    }
+}
+
+fn os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "osx"
+    } else {
+        "linux"
+    }
 }
 
 fn rule_allows(rules: Option<&Value>) -> bool {
@@ -859,5 +910,145 @@ mod tests {
         assert!(args
             .iter()
             .any(|arg| arg == "cpw.mods.bootstraplauncher.BootstrapLauncher"));
+    }
+
+    #[test]
+    fn classpath_uses_native_classifier_for_profile_libraries() {
+        let classifier = if cfg!(target_os = "windows") {
+            "natives-windows"
+        } else if cfg!(target_os = "macos") {
+            "natives-osx"
+        } else {
+            "natives-linux"
+        };
+        let json = serde_json::json!({
+            "libraries": [{
+                "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4+legacyfabric.18",
+                "url": "https://maven.legacyfabric.net/",
+                "natives": {
+                    "linux": "natives-linux",
+                    "osx": "natives-osx",
+                    "windows": "natives-windows"
+                }
+            }]
+        });
+        let game_dir = Path::new("C:/mc");
+        let value = classpath(
+            &json,
+            &game_dir.join("libraries"),
+            &game_dir.join("versions/instance"),
+            "instance",
+            "instance",
+            false,
+        );
+        let expected = game_dir
+            .join("libraries")
+            .join(format!(
+                "org/lwjgl/lwjgl/lwjgl-platform/2.9.4+legacyfabric.18/lwjgl-platform-2.9.4+legacyfabric.18-{classifier}.jar"
+            ))
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert!(
+            value
+                .split(';')
+                .any(|entry| entry.replace('\\', "/") == expected),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn legacy_auth_session_placeholder_uses_token_or_dash() {
+        let json = serde_json::json!({
+            "id": "legacy",
+            "type": "release",
+            "mainClass": "net.minecraft.client.main.Main",
+            "arguments": {
+                "jvm": ["-Djava.library.path=${natives_directory}"],
+                "game": ["--session", "${auth_session}"]
+            },
+            "libraries": []
+        });
+        let mut account = LaunchAccount {
+            username: "Steve".to_owned(),
+            uuid: "0".repeat(32),
+            access_token: String::new(),
+            account_type: "离线账户".to_owned(),
+            server: String::new(),
+        };
+        let patch = fixture(json, "legacy", "b1.7.3", false);
+        let offline = build(&patch, &Settings::default(), &account).unwrap();
+        let position = offline
+            .iter()
+            .position(|arg| arg == "--session")
+            .expect("session flag");
+        assert_eq!(offline[position + 1], "-");
+
+        account.access_token = "abc".to_owned();
+        account.uuid = "0123456789abcdef0123456789abcdef".to_owned();
+        let online = build(&patch, &Settings::default(), &account).unwrap();
+        let position = online
+            .iter()
+            .position(|arg| arg == "--session")
+            .expect("session flag");
+        assert_eq!(
+            online[position + 1],
+            "token:abc:0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    #[ignore = "需要 TURF_TEST_GAME_DIR 指向已安装各加载器实例的游戏目录"]
+    fn installed_loader_arguments_build() {
+        let Ok(game_dir) = std::env::var("TURF_TEST_GAME_DIR") else {
+            return;
+        };
+        let settings = Settings {
+            game_dir: game_dir.clone(),
+            ..Settings::default()
+        };
+        let account = LaunchAccount {
+            username: "Player".to_owned(),
+            uuid: "0".repeat(32),
+            access_token: String::new(),
+            account_type: "离线账户".to_owned(),
+            server: String::new(),
+        };
+        let ids = [
+            "1.12.2-forge-14.23.5.2860",
+            "1.7.10-forge-10.13.4.1614",
+            "1.20.1-forge-47.4.0",
+            "neoforge-21.1.72",
+            "1.20.1-neoforge-47.1.106",
+            "fabric-loader-0.16.9-1.20.1",
+            "quilt-loader-0.23.1-1.20.1",
+            "fabric-loader-0.20.1-1.12.2",
+            "fabric-loader-0.20.1-b1.7.3",
+        ];
+        for id in ids {
+            let Ok(patch) = crate::version::patch::build(&settings, id) else {
+                continue;
+            };
+            let args = build(&patch, &settings, &account)
+                .unwrap_or_else(|error| panic!("{id} 构建启动参数失败：{error}"));
+            let leftover: Vec<&String> = args.iter().filter(|arg| arg.contains("${")).collect();
+            assert!(leftover.is_empty(), "{id} 存在未替换占位符：{leftover:?}");
+            let joined = args.join(" ");
+            if id == "fabric-loader-0.20.1-1.12.2" || id == "fabric-loader-0.20.1-b1.7.3" {
+                let suffix = format!("-{}.jar", {
+                    if cfg!(target_os = "windows") {
+                        "natives-windows"
+                    } else if cfg!(target_os = "macos") {
+                        "natives-osx"
+                    } else {
+                        "natives-linux"
+                    }
+                });
+                assert!(
+                    joined.contains(&format!("lwjgl-platform-2.9.4+legacyfabric.18{suffix}"))
+                        || joined.contains(&format!("lwjgl-platform-2.9.4-babric.1{suffix}")),
+                    "{id} 的 classpath 缺少 natives classifier：{joined}"
+                );
+            }
+        }
     }
 }

@@ -10,6 +10,7 @@ export type TaskPhase =
   | "download"
   | "extract"
   | "natives"
+  | "install"
   | "done"
   | "error"
   | "paused"
@@ -295,9 +296,13 @@ export function isDesktop() {
   return "__TAURI_INTERNALS__" in window;
 }
 
-export function toLoader(loader: string): "Vanilla" | "Fabric" | "Forge" {
+export function toLoader(loader: string): "Vanilla" | "Fabric" | "Forge" | "OptiFine" | "LiteLoader" {
   const value = loader.trim().toLowerCase();
-  if (value === "fabric" || value === "quilt") return "Fabric";
+  if (value === "optifine" || value.includes("optifine")) return "OptiFine";
+  if (value === "liteloader" || value.includes("liteloader")) return "LiteLoader";
+  if (value === "fabric" || value === "quilt" || value === "legacyfabric" || value === "babric") {
+    return "Fabric";
+  }
   if (value === "forge" || value === "neoforge") return "Forge";
   return "Vanilla";
 }
@@ -458,6 +463,34 @@ export const downloadApi = {
       javaArgs: value.javaArgs ?? null,
     });
   },
+  readGameOptions(versionId?: string | null) {
+    return invoke<GameOptionEntry[]>("read_game_options", { versionId: versionId || null });
+  },
+  setGameOption(versionId: string | null | undefined, key: string, value: string) {
+    return invoke<string | null>("set_game_option", {
+      versionId: versionId || null,
+      key,
+      value,
+    });
+  },
+  listGameServers(versionId?: string | null) {
+    return invoke<GameServerEntry[]>("list_game_servers", { versionId: versionId || null });
+  },
+  addGameServer(versionId: string | null | undefined, server: GameServerEntry) {
+    return invoke<GameServerEntry[]>("add_game_server", {
+      versionId: versionId || null,
+      server,
+    });
+  },
+  removeGameServer(versionId: string | null | undefined, address: string) {
+    return invoke<GameServerEntry[]>("remove_game_server", {
+      versionId: versionId || null,
+      address,
+    });
+  },
+  discoverLanWorlds(timeoutMs = 2500) {
+    return invoke<LanWorld[]>("discover_lan_worlds", { timeoutMs });
+  },
   previewModpack(path: string) {
     return invoke<ModpackPreview>("preview_modpack", { path });
   },
@@ -565,6 +598,21 @@ export const downloadApi = {
       isolated,
     });
   },
+  startLoaderInstall(
+    loader: string,
+    gameVersion: string,
+    loaderVersion: string,
+    instanceName?: string,
+    isolated = true
+  ) {
+    return invoke<string>("start_install_loader", {
+      loader,
+      gameVersion,
+      loaderVersion,
+      instanceName,
+      isolated,
+    });
+  },
   lookupProjectZh(titles: string[]) {
     return invoke<Record<string, ProjectZh>>("lookup_project_zh", { titles });
   },
@@ -599,6 +647,26 @@ export interface InstanceSettingsOverride {
   memoryMb?: number | null;
   javaPath?: string | null;
   javaArgs?: string | null;
+}
+
+export interface GameOptionEntry {
+  key: string;
+  value: string;
+}
+
+export interface GameServerEntry {
+  name: string;
+  address: string;
+  icon?: string | null;
+  acceptTextures: boolean;
+  hidden?: boolean | null;
+}
+
+export interface LanWorld {
+  motd: string;
+  address: string;
+  port: number;
+  displayAddress: string;
 }
 
 export interface ModpackPreview {

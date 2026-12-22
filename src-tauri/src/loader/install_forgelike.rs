@@ -9,13 +9,12 @@ use std::{
     sync::Arc,
 };
 
-use futures_util::{stream, StreamExt};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use zip::ZipArchive;
 
 use crate::{
-    download::{self, DownloadLimits, Job, JobError, TaskHandle},
+    download::{self, Job, JobError, TaskHandle},
     java,
     mirror::{Mirror, Source},
     settings::Settings,
@@ -36,6 +35,15 @@ fn installer_source(loader: &str, game_version: &str, loader_version: &str) -> (
             format!("{prefix}{loader_version}")
         };
         let maven = super::FORGE_MAVEN;
+        (format!("{maven}/{full}/forge-{full}-installer.jar"), full)
+    } else if game_version == "1.20.1" {
+        let prefix = format!("{game_version}-");
+        let full = if loader_version.starts_with(&prefix) {
+            loader_version.to_owned()
+        } else {
+            format!("{prefix}{loader_version}")
+        };
+        let maven = super::NEOFORGE_LEGACY_MAVEN;
         (format!("{maven}/{full}/forge-{full}-installer.jar"), full)
     } else {
         let maven = super::NEOFORGE_MAVEN;
@@ -59,6 +67,11 @@ fn default_version_id(
             .strip_prefix(&format!("{game_version}-"))
             .unwrap_or(full);
         format!("{game_version}-forge-{forge}")
+    } else if game_version == "1.20.1" {
+        let build = full
+            .strip_prefix(&format!("{game_version}-"))
+            .unwrap_or(full);
+        format!("1.20.1-neoforge-{build}")
     } else {
         format!("neoforge-{loader_version}")
     }
@@ -67,6 +80,8 @@ fn default_version_id(
 fn lzma_dir(game_dir: &Path, loader: &str, full: &str, loader_version: &str) -> PathBuf {
     let base = if loader == "forge" {
         format!("net/minecraftforge/forge/{full}")
+    } else if loader == "neoforge" && full.starts_with("1.20.1-") {
+        format!("net/neoforged/forge/{full}")
     } else {
         format!("net/neoforged/neoforge/{loader_version}")
     };
@@ -163,32 +178,70 @@ fn sha1_of_file(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// processor 退出成功后仍要核对声明的输出。
-fn verify_outputs(processor: &Value, library_dir: &Path) -> Result<(), String> {
-    let Some(outputs) = processor.get("outputs").and_then(Value::as_array) else {
-        return Ok(());
-    };
+fn expand_output_value(
+    value: &str,
+    profile: &Value,
+    placeholders: &processors::Placeholders<'_>,
+) -> Result<String, String> {
+    let data = profile
+        .get("data")
+        .ok_or("install_profile.json 缺少 data")?;
+    let parts = processors::expand_arg(value, data, placeholders)?;
+    Ok(parts.join(" "))
+}
 
-    for output in outputs {
-        let coords = output.get("jar").and_then(Value::as_str);
-        let rel = coords.and_then(processors::maven_path);
-        let Some(rel) = rel else {
+fn expand_processor_outputs(
+    processor: &Value,
+    profile: &Value,
+    placeholders: &processors::Placeholders<'_>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let Some(outputs) = processor.get("outputs").and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::with_capacity(outputs.len());
+    for (key, value) in outputs {
+        let Some(value) = value.as_str() else {
             continue;
         };
-        let path = library_dir.join(rel);
+        let path = expand_output_value(key, profile, placeholders)?;
+        let expected = expand_output_value(value, profile, placeholders)?;
+        let expected = expected
+            .trim()
+            .trim_matches('\'')
+            .trim_matches('"')
+            .to_ascii_lowercase();
+        result.push((PathBuf::from(path), expected));
+    }
+    Ok(result)
+}
+
+fn outputs_satisfied(outputs: &[(PathBuf, String)]) -> bool {
+    !outputs.is_empty()
+        && outputs.iter().all(|(path, expected)| {
+            path.is_file()
+                && (expected.is_empty()
+                    || sha1_of_file(path)
+                        .map(|actual| actual.eq_ignore_ascii_case(expected))
+                        .unwrap_or(false))
+        })
+}
+
+/// processor 退出成功后仍要核对声明的输出。
+fn verify_outputs(outputs: &[(PathBuf, String)]) -> Result<(), String> {
+    for (path, expected) in outputs {
         if !path.is_file() {
             return Err(format!("processor 输出缺失或校验不符：{}", path.display()));
         }
-        let expected = output
-            .get("sha1")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !expected.is_empty() && sha1_of_file(&path)? != expected {
-            return Err(format!("processor 输出缺失或校验不符：{}", path.display()));
+        if !expected.is_empty() {
+            let actual = sha1_of_file(path)?;
+            if !actual.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "processor 输出校验不符：{}（期望 {expected}，实际 {actual}）",
+                    path.display()
+                ));
+            }
         }
     }
-
     Ok(())
 }
 
@@ -253,57 +306,6 @@ impl Rollback {
     }
 }
 
-async fn download_libraries(
-    http: &reqwest::Client,
-    mirror: &Mirror,
-    settings: &Settings,
-    version_id: &str,
-    jobs: Vec<Job>,
-) -> Result<bool, String> {
-    let verify = settings.verify_files;
-    let jobs: Vec<Job> = jobs
-        .into_iter()
-        .filter(|job| download::job_missing(job, verify))
-        .collect();
-
-    let task = Arc::new(TaskHandle::new(version_id));
-    task.set_phase_without_app("download", "正在下载加载器依赖");
-    let total: u64 = jobs.iter().map(|job| job.size).sum();
-    task.set_totals(total, jobs.len() as u32);
-
-    let concurrency = settings.connections.max(1) as usize;
-    let limits = DownloadLimits::new(settings.connections);
-
-    let results = stream::iter(jobs.into_iter().map(|job| {
-        let http = http.clone();
-        let mirror = mirror.clone();
-        let task = task.clone();
-        let limits = limits.clone();
-        async move { download::download_job(&http, &mirror, &task, &job, verify, &limits).await }
-    }))
-    .buffer_unordered(concurrency)
-    .collect::<Vec<Result<(), JobError>>>()
-    .await;
-
-    let mut failures: Vec<String> = Vec::new();
-    let mut aborted = false;
-    for result in results {
-        match result {
-            Ok(()) => {}
-            Err(JobError::Aborted) => aborted = true,
-            Err(JobError::Failed(message)) => failures.push(message),
-        }
-    }
-
-    if aborted {
-        return Ok(false);
-    }
-    if let Some(first) = failures.first() {
-        return Err(format!("{} 个依赖下载失败：{}", failures.len(), first));
-    }
-    Ok(true)
-}
-
 async fn execute(
     processor: &Value,
     java_path: &str,
@@ -312,10 +314,15 @@ async fn execute(
     args: &[String],
     game_dir: &Path,
 ) -> Result<(), String> {
+    let separator = if cfg!(target_os = "windows") {
+        ";"
+    } else {
+        ":"
+    };
     let mut classpath_arg = String::new();
     for entry in classpath {
         classpath_arg.push_str(entry);
-        classpath_arg.push(';');
+        classpath_arg.push_str(separator);
     }
     classpath_arg.push_str(jar_path);
 
@@ -380,6 +387,138 @@ fn client_jar(game_dir: &Path, game_version: &str) -> PathBuf {
         .join(format!("{game_version}.jar"))
 }
 
+fn candidates_for_official(mirror: &Mirror, official: &str) -> Vec<String> {
+    let bmcl = Mirror {
+        kind: crate::mirror::MirrorKind::Bmclapi,
+        base: crate::mirror::DEFAULT_BMCLAPI.to_owned(),
+    }
+    .resolve(&Source::Url(official.to_owned()));
+    const NEOFORGE_RELEASES: &str = "https://maven.neoforged.net/releases/";
+    let forge_cdn = official
+        .strip_prefix(NEOFORGE_RELEASES)
+        .map(|rest| format!("https://neoforged.forgecdn.net/releases/{rest}"));
+    let mut candidates = Vec::new();
+    if let Some(cdn) = &forge_cdn {
+        candidates.push(cdn.clone());
+    }
+    if mirror.kind == crate::mirror::MirrorKind::Official {
+        candidates.push(official.to_owned());
+    } else {
+        let preferred = mirror.resolve(&Source::Url(official.to_owned()));
+        candidates.push(preferred);
+        candidates.push(official.to_owned());
+    }
+    if let Some(cdn) = forge_cdn {
+        candidates.push(cdn);
+    }
+    candidates.push(bmcl);
+    let mut unique = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if !unique.contains(&candidate) {
+            unique.push(candidate);
+        }
+    }
+    unique
+}
+
+const FORGE_DOUBLE_SUFFIX_MC: &[&str] = &["1.7.10", "1.8", "1.8.8", "1.8.9", "1.9", "1.9.4"];
+
+fn installer_candidates(
+    mirror: &Mirror,
+    primary_official: &str,
+    loader: &str,
+    game_version: &str,
+    loader_version: &str,
+    full: &str,
+) -> Vec<String> {
+    let mut officials = vec![primary_official.to_owned()];
+    let echo_suffix = format!("-{game_version}");
+    let needs_echo = loader == "forge"
+        && FORGE_DOUBLE_SUFFIX_MC
+            .iter()
+            .any(|mc| mc.eq_ignore_ascii_case(game_version))
+        && !loader_version.is_empty()
+        && !loader_version
+            .to_ascii_lowercase()
+            .ends_with(&echo_suffix.to_ascii_lowercase());
+    if needs_echo {
+        let echoed = format!("{full}{echo_suffix}");
+        officials.push(format!(
+            "{}/{echoed}/forge-{echoed}-installer.jar",
+            super::FORGE_MAVEN
+        ));
+    }
+    let mut result: Vec<String> = Vec::new();
+    for official in &officials {
+        for candidate in candidates_for_official(mirror, official) {
+            if !result.contains(&candidate) {
+                result.push(candidate);
+            }
+        }
+    }
+    result
+}
+
+async fn download_installer(
+    http: &reqwest::Client,
+    _mirror: &Mirror,
+    settings: &Settings,
+    task: &Arc<TaskHandle>,
+    candidates: Vec<String>,
+    loader: &str,
+    dest: &Path,
+) -> Result<(), String> {
+    let mut expected = String::new();
+    let mut last_checksum_error = String::from("没有可用的 SHA1 地址");
+    for url in &candidates {
+        match super::fetch_text(http, &format!("{url}.sha1")).await {
+            Ok(text) => match parse_sha1_checksum(&text) {
+                Ok(sha1) => {
+                    expected = sha1;
+                    break;
+                }
+                Err(error) => last_checksum_error = error,
+            },
+            Err(error) => last_checksum_error = error,
+        }
+    }
+    if expected.is_empty() {
+        return Err(format!("获取安装器 SHA1 失败：{last_checksum_error}"));
+    }
+    task.restart_phase("download", &format!("正在下载 {loader} 加载器安装器"), 0, 1);
+    let _ = fs::remove_file(dest);
+    let official_mirror = Mirror {
+        kind: crate::mirror::MirrorKind::Official,
+        base: String::new(),
+    };
+    let limits = download::DownloadLimits::new(settings.connections);
+    let mut last_error = String::from("没有可用的安装器地址");
+    for url in candidates {
+        let job = Job {
+            source: Source::Url(url),
+            dest: dest.to_path_buf(),
+            size: 0,
+            sha1: expected.clone(),
+        };
+        match download::download_job(
+            http,
+            &official_mirror,
+            task,
+            &job,
+            settings.verify_files,
+            &limits,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(JobError::Aborted) => return Err(download::interrupted_reason(task).to_owned()),
+            Err(JobError::Failed(message)) => last_error = message,
+        }
+    }
+    Err(format!("下载安装器失败：{last_error}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn install_unpacked(
     http: &reqwest::Client,
     mirror: &Mirror,
@@ -388,6 +527,7 @@ pub(crate) async fn install_unpacked(
     game_version: &str,
     loader_version: &str,
     instance_name: Option<&str>,
+    task: &Arc<TaskHandle>,
 ) -> Result<String, String> {
     let game_dir = Path::new(&settings.game_dir);
     super::require_parent(game_dir, game_version)?;
@@ -399,16 +539,20 @@ pub(crate) async fn install_unpacked(
             "需要先完整安装 {game_version} 原版（缺少客户端 jar）"
         ));
     }
+    if !task.wants_run() {
+        return Err(download::interrupted_reason(task).to_owned());
+    }
 
     let (url, full) = installer_source(loader, game_version, loader_version);
-    let bytes = super::fetch_binary(http, &url).await?;
-    verify_installer_checksum(http, &url, &bytes).await?;
-    let staging = game_dir.join("turf-installer");
+    let candidates =
+        installer_candidates(mirror, &url, loader, game_version, loader_version, &full);
+    let staging = game_dir
+        .join("turf-installer")
+        .join(format!("{loader}-{full}"));
     fs::create_dir_all(&staging)
         .map_err(|error| format!("创建目录失败（{}）：{error}", staging.display()))?;
     let installer = staging.join(format!("{loader}-{full}-installer.jar"));
-    fs::write(&installer, &bytes)
-        .map_err(|error| format!("写入安装器失败（{}）：{error}", installer.display()))?;
+    download_installer(http, mirror, settings, task, candidates, loader, &installer).await?;
 
     let mut rollback = Rollback::default();
     let result = install_files(
@@ -422,11 +566,13 @@ pub(crate) async fn install_unpacked(
         &full,
         &installer,
         &mut rollback,
+        task,
     )
     .await;
 
     let _ = fs::remove_file(&installer);
     let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir(game_dir.join("turf-installer"));
 
     match result {
         Ok(version_id) => Ok(version_id),
@@ -445,26 +591,6 @@ fn parse_sha1_checksum(text: &str) -> Result<String, String> {
     Ok(value.to_ascii_lowercase())
 }
 
-/// 官方 Maven 同时发布 `.sha1`；在解包或执行任何 processor 之前校验安装器完整性。
-async fn verify_installer_checksum(
-    http: &reqwest::Client,
-    url: &str,
-    bytes: &[u8],
-) -> Result<(), String> {
-    let text = super::fetch_text(http, &format!("{url}.sha1"))
-        .await
-        .map_err(|error| format!("获取安装器 SHA1 失败：{error}"))?;
-    let expected = parse_sha1_checksum(&text)?;
-    let actual = format!("{:x}", Sha1::digest(bytes));
-    if actual.eq_ignore_ascii_case(&expected) {
-        Ok(())
-    } else {
-        Err(format!(
-            "安装器 SHA1 校验不一致（期望 {expected}，实际 {actual}）"
-        ))
-    }
-}
-
 async fn install_files(
     http: &reqwest::Client,
     mirror: &Mirror,
@@ -476,12 +602,19 @@ async fn install_files(
     full: &str,
     installer: &Path,
     rollback: &mut Rollback,
+    task: &Arc<TaskHandle>,
 ) -> Result<String, String> {
     let game_dir = Path::new(&settings.game_dir);
     let libraries_dir = game_dir.join("libraries");
     let mut bundle = profile::read_installer(installer)?;
     profile::check_profile_name(&bundle.profile, loader, game_version)?;
     let legacy = profile::is_legacy(&bundle.profile);
+    if !legacy && bundle.client_lzma.is_none() {
+        return Err(format!(
+            "安装器缺少 data/client.lzma（{}）",
+            installer.display()
+        ));
+    }
 
     let version_id = match instance_name {
         Some(name) => download::sanitize_instance(name)?,
@@ -497,9 +630,15 @@ async fn install_files(
         .map_err(|error| format!("序列化版本 JSON 失败：{error}"))?;
     rollback.write(&version_json_path, text.as_bytes())?;
 
-    let lzma_path = lzma_dir(game_dir, loader, full, loader_version).join("client.lzma");
-    rollback.write(&lzma_path, &bundle.client_lzma)?;
-    set_binpatch(&mut bundle.profile, &lzma_path)?;
+    if !legacy {
+        let lzma_path = lzma_dir(game_dir, loader, full, loader_version).join("client.lzma");
+        let lzma = bundle
+            .client_lzma
+            .as_deref()
+            .ok_or("安装器缺少 data/client.lzma")?;
+        rollback.write(&lzma_path, lzma)?;
+        set_binpatch(&mut bundle.profile, &lzma_path)?;
+    }
 
     // {MINECRAFT_JAR} 指向版本隔离目录，而原版 jar 在原版目录；jarsplitter 要读它，
     // 所以先复制一份过去。这份副本只被读取、不被修改：binarypatcher 的输出是另一个文件。
@@ -508,6 +647,10 @@ async fn install_files(
     let vanilla_bytes = fs::read(&vanilla_jar)
         .map_err(|error| format!("读取原版 jar 失败（{}）：{error}", vanilla_jar.display()))?;
     rollback.write(&isolated_jar, &vanilla_bytes)?;
+
+    if legacy {
+        extract_bundled_legacy_jar(installer, &bundle.profile, &libraries_dir, rollback)?;
+    }
 
     // 两组库用途不同、互不包含：install_profile.libraries 供 processor 使用，
     // version.json 的 libraries 供游戏启动使用。官方 installer 进程两组都会下载，
@@ -521,13 +664,15 @@ async fn install_files(
             sha1: library.sha1,
         });
     }
-    let continued = download_libraries(http, mirror, settings, &version_id, jobs).await?;
-    if !continued {
-        return Ok(version_id);
+    download::download_jobs_with_task(http, mirror, settings, task, jobs, "正在下载加载器依赖库")
+        .await?;
+    if !task.wants_run() {
+        return Err(download::interrupted_reason(task).to_owned());
     }
 
     if !legacy {
-        let java = java::pick(&settings.java_path, super::required_java(game_version))?;
+        let required_java = super::required_java_from_parent(game_dir, game_version);
+        let java = java::pick(&settings.java_path, required_java)?;
         let placeholders = processors::Placeholders {
             game_dir,
             library_dir: &libraries_dir,
@@ -540,9 +685,32 @@ async fn install_files(
                 if !processors::runs_on_client(processor) {
                     continue;
                 }
+                if !task.wants_run() {
+                    return Err(download::interrupted_reason(task).to_owned());
+                }
+                task.restart_phase(
+                    "install",
+                    &format!("正在执行 {} 加载器后处理", loader),
+                    0,
+                    0,
+                );
+                let outputs = expand_processor_outputs(processor, &bundle.profile, &placeholders)?;
                 // 输出已存在且 SHA1 匹配说明上次已跑完，跳过即可从中断处续上。
-                if processors::outputs_satisfied(processor, &libraries_dir) {
+                if outputs_satisfied(&outputs) {
                     continue;
+                }
+                ensure_processor_dependencies(
+                    http,
+                    mirror,
+                    settings,
+                    task,
+                    loader,
+                    processor,
+                    &libraries_dir,
+                )
+                .await?;
+                if !task.wants_run() {
+                    return Err(download::interrupted_reason(task).to_owned());
                 }
                 let (jar_path, classpath) = processors::classpath_for(processor, &libraries_dir)?;
                 for path in std::iter::once(&jar_path).chain(classpath.iter()) {
@@ -556,13 +724,48 @@ async fn install_files(
                 )
                 .await?;
                 // 退出码为 0 不代表有产出：输入不对时有的 processor 会静默跳过。
-                verify_outputs(processor, &libraries_dir)?;
+                verify_outputs(&outputs)?;
             }
         }
         verify_patched_jar(&bundle.profile, &libraries_dir)?;
     }
 
     Ok(version_id)
+}
+
+fn extract_bundled_legacy_jar(
+    installer: &Path,
+    install_profile: &Value,
+    libraries_dir: &Path,
+    rollback: &mut Rollback,
+) -> Result<(), String> {
+    let install = install_profile.get("install");
+    let install_path = install
+        .and_then(|value| value.get("path"))
+        .and_then(Value::as_str);
+    let profile_path = install_profile.get("path").and_then(Value::as_str);
+    let coordinate = install_path.or(profile_path).unwrap_or_default().trim();
+    if coordinate.is_empty() {
+        return Ok(());
+    }
+    let destination_rel = processors::maven_path(coordinate)
+        .ok_or_else(|| format!("install_profile.json 的 path 坐标无效：{coordinate}"))?;
+    let entry = match install
+        .and_then(|value| value.get("filePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(file_path) => file_path.to_owned(),
+        None => match profile_path.and_then(processors::maven_path) {
+            Some(rel) => format!("maven/{rel}"),
+            None => format!("maven/{destination_rel}"),
+        },
+    };
+    let bytes = profile::read_installer_entry(installer, &entry)?;
+    let destination =
+        libraries_dir.join(destination_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    rollback.write(&destination, &bytes)
 }
 
 /// 为单个 processor 展开全部参数。`profile` 是整个 install_profile，
@@ -585,6 +788,95 @@ fn expand_processor_args(
         }
     }
     Ok(args)
+}
+
+async fn download_url_candidates(
+    http: &reqwest::Client,
+    settings: &Settings,
+    task: &Arc<TaskHandle>,
+    dest: &Path,
+    candidates: Vec<String>,
+) -> Result<(), String> {
+    let official_mirror = Mirror {
+        kind: crate::mirror::MirrorKind::Official,
+        base: String::new(),
+    };
+    let limits = download::DownloadLimits::new(settings.connections);
+    let mut last_error = String::from("没有可用地址");
+    for url in candidates {
+        let job = Job {
+            source: Source::Url(url),
+            dest: dest.to_path_buf(),
+            size: 0,
+            sha1: String::new(),
+        };
+        match download::download_job(
+            http,
+            &official_mirror,
+            task,
+            &job,
+            settings.verify_files,
+            &limits,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(JobError::Aborted) => return Err(download::interrupted_reason(task).to_owned()),
+            Err(JobError::Failed(message)) => last_error = message,
+        }
+    }
+    Err(last_error)
+}
+
+async fn ensure_processor_dependencies(
+    http: &reqwest::Client,
+    mirror: &Mirror,
+    settings: &Settings,
+    task: &Arc<TaskHandle>,
+    loader: &str,
+    processor: &Value,
+    libraries_dir: &Path,
+) -> Result<(), String> {
+    let mut coordinates: Vec<&str> = Vec::new();
+    if let Some(jar) = processor.get("jar").and_then(Value::as_str) {
+        coordinates.push(jar);
+    }
+    if let Some(classpath) = processor.get("classpath").and_then(Value::as_array) {
+        coordinates.extend(classpath.iter().filter_map(Value::as_str));
+    }
+    const CENTRAL: &str = "https://repo.maven.apache.org/maven2";
+    const LIBRARIES: &str = "https://libraries.minecraft.net";
+    const FORGE_ROOT: &str = "https://maven.minecraftforge.net";
+    const NEOFORGE_ROOT: &str = "https://maven.neoforged.net/releases";
+
+    for coordinate in coordinates {
+        let Some(rel) = processors::maven_path(coordinate) else {
+            continue;
+        };
+        let dest = libraries_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if dest.is_file() {
+            continue;
+        }
+        let (primary, fallbacks): (&str, [&str; 3]) = if loader == "neoforge" {
+            (NEOFORGE_ROOT, [FORGE_ROOT, CENTRAL, LIBRARIES])
+        } else {
+            (FORGE_ROOT, [NEOFORGE_ROOT, CENTRAL, LIBRARIES])
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if mirror.kind != crate::mirror::MirrorKind::Official {
+            candidates.push(mirror.resolve(&Source::Url(format!("{primary}/{rel}"))));
+        }
+        candidates.push(format!("{primary}/{rel}"));
+        for base in fallbacks {
+            candidates.push(format!("{base}/{rel}"));
+        }
+        candidates.push(format!("{}/maven/{rel}", crate::mirror::DEFAULT_BMCLAPI));
+        candidates.dedup();
+        download_url_candidates(http, settings, task, &dest, candidates)
+            .await
+            .map_err(|error| format!("processor 依赖下载失败（{coordinate}）：{error}"))?;
+    }
+    Ok(())
 }
 
 /// binarypatcher 以 {PATCHED} 为输出产出 Forge 主 jar，退出码为 0 时也可能没有写文件。
@@ -690,6 +982,43 @@ mod tests {
             url,
             format!("{neoforge_maven}/21.1.72/neoforge-21.1.72-installer.jar")
         );
+
+        let (url, full) = installer_source("neoforge", "1.20.1", "47.1.106");
+        assert_eq!(full, "1.20.1-47.1.106");
+        assert_eq!(
+            url,
+            "https://maven.neoforged.net/releases/net/neoforged/forge/1.20.1-47.1.106/forge-1.20.1-47.1.106-installer.jar"
+        );
+    }
+
+    #[test]
+    fn neoforge_installer_candidates_prefer_forgecdn() {
+        let official = "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.72/neoforge-21.1.72-installer.jar";
+        let mirror = Mirror {
+            kind: crate::mirror::MirrorKind::Official,
+            base: String::new(),
+        };
+        let candidates = installer_candidates(
+            &mirror, official, "neoforge", "1.21.1", "21.1.72", "21.1.72",
+        );
+        assert_eq!(
+            candidates.first().map(String::as_str),
+            Some("https://neoforged.forgecdn.net/releases/net/neoforged/neoforge/21.1.72/neoforge-21.1.72-installer.jar")
+        );
+        assert!(candidates.iter().any(|url| url == official));
+    }
+
+    #[test]
+    fn forge_double_suffix_candidates_include_echoed_artifact() {
+        let (url, full) = installer_source("forge", "1.7.10", "10.13.4.1614");
+        let mirror = Mirror {
+            kind: crate::mirror::MirrorKind::Official,
+            base: String::new(),
+        };
+        let candidates =
+            installer_candidates(&mirror, &url, "forge", "1.7.10", "10.13.4.1614", &full);
+        assert!(candidates.iter().any(|candidate| candidate
+            == "https://maven.minecraftforge.net/net/minecraftforge/forge/1.7.10-10.13.4.1614-1.7.10/forge-1.7.10-10.13.4.1614-1.7.10-installer.jar"));
     }
 
     #[test]
@@ -878,32 +1207,67 @@ mod tests {
     #[test]
     fn verify_outputs_cases() {
         let dir = temp_dir("verify-outputs");
-        write_output(&dir, "g/a/1/a-1.jar", "hello");
-        let good = json!({ "outputs": [{ "jar": "g:a:1", "sha1": sha1_text("hello") }] });
-        assert!(verify_outputs(&good, &dir).is_ok());
+        let path = write_output(&dir, "g/a/1/a-1.jar", "hello");
+        let good = vec![(path.clone(), sha1_text("hello"))];
+        assert!(verify_outputs(&good).is_ok());
+        assert!(outputs_satisfied(&good));
 
-        let no_sha1 = json!({ "outputs": [{ "jar": "g:a:1", "sha1": "" }] });
-        assert!(verify_outputs(&no_sha1, &dir).is_ok());
+        let no_sha1 = vec![(path.clone(), String::new())];
+        assert!(verify_outputs(&no_sha1).is_ok());
 
-        let missing = json!({ "outputs": [{ "jar": "g:b:2", "sha1": sha1_text("x") }] });
-        let error = verify_outputs(&missing, &dir).unwrap_err();
+        let missing = vec![(dir.join("g/b/2/b-2.jar"), sha1_text("x"))];
+        let error = verify_outputs(&missing).unwrap_err();
         assert!(error.contains("输出缺失或校验不符"), "{error}");
         assert!(error.contains("g") && error.contains("b-2.jar"), "{error}");
+        assert!(!outputs_satisfied(&missing));
 
-        let mismatch = json!({ "outputs": [{ "jar": "g:a:1", "sha1": sha1_text("other") }] });
-        assert!(verify_outputs(&mismatch, &dir)
+        let mismatch = vec![(path.clone(), sha1_text("other"))];
+        assert!(verify_outputs(&mismatch)
             .unwrap_err()
-            .contains("输出缺失或校验不符"));
+            .contains("输出校验不符"));
+        assert!(!outputs_satisfied(&mismatch));
 
-        assert!(verify_outputs(&json!({}), &dir).is_ok());
-        assert!(verify_outputs(&json!({ "outputs": "x" }), &dir).is_ok());
-        let bad_entries = json!({ "outputs": [{ "jar": "bogus" }, { "jar": 42 }] });
-        assert!(verify_outputs(&bad_entries, &dir).is_ok());
+        assert!(verify_outputs(&[]).is_ok());
+        assert!(!outputs_satisfied(&[]));
 
         let upper_sha = sha1_text("hello").to_uppercase();
-        let upper = json!({ "outputs": [{ "jar": "g:a:1", "sha1": upper_sha }] });
-        assert!(verify_outputs(&upper, &dir).is_ok());
+        let upper = vec![(path, upper_sha)];
+        assert!(verify_outputs(&upper).is_ok());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expand_processor_outputs_reads_real_profile_object_map() {
+        let root = temp_dir("expand-outputs");
+        let libraries = root.join("libraries");
+        let profile = json!({
+            "data": {
+                "MC_SLIM": { "client": "[net.minecraft:client:1.20.1-20230612.114412:slim]" },
+                "MC_SLIM_SHA": { "client": "'de86b035d2da0f78940796bb95c39a932ed84834'" }
+            }
+        });
+        let processor = json!({
+            "outputs": { "{MC_SLIM}": "{MC_SLIM_SHA}" }
+        });
+        let main_jar = root.join("versions/1.20.1-forge-47.4.0/1.20.1-forge-47.4.0.jar");
+        let installer = root.join("installer.jar");
+        let placeholders = processors::Placeholders {
+            game_dir: &root,
+            library_dir: &libraries,
+            game_version: "1.20.1",
+            main_jar: &main_jar,
+            installer: &installer,
+        };
+        let outputs = expand_processor_outputs(&processor, &profile, &placeholders).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(
+            outputs[0].0,
+            libraries.join(
+                "net/minecraft/client/1.20.1-20230612.114412/client-1.20.1-20230612.114412-slim.jar"
+            )
+        );
+        assert_eq!(outputs[0].1, "de86b035d2da0f78940796bb95c39a932ed84834");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

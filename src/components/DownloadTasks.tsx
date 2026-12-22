@@ -37,6 +37,7 @@ const PHASE_LABEL: Record<TaskPhase, string> = {
   download: "下载中",
   extract: "解压覆盖",
   natives: "解压中",
+  install: "安装中",
   done: "已完成",
   error: "失败",
   paused: "已暂停",
@@ -49,13 +50,14 @@ const ORDER: Record<TaskPhase, number> = {
   download: 0,
   extract: 0,
   natives: 0,
+  install: 0,
   paused: 1,
   error: 2,
   done: 3,
   cancelled: 3,
 };
 
-const ACTIVE: TaskPhase[] = ["prepare", "resolve", "download", "extract", "natives"];
+const ACTIVE: TaskPhase[] = ["prepare", "resolve", "download", "extract", "natives", "install"];
 
 type FilterId = "all" | "active" | "paused" | "prepare" | "done" | "error";
 
@@ -129,7 +131,7 @@ const MODPACK_STEPS = [
 const STEP_LABELS: Record<string, string[]> = {
   整合包: MODPACK_STEPS,
   原版游戏: ["获取版本清单", "下载游戏资源文件", "解压原生库", "校验与收尾"],
-  加载器: ["获取加载器清单", "下载加载器安装器", "安装加载器", "校验与收尾"],
+  加载器: ["获取版本与加载器清单", "下载游戏与加载器依赖", "安装加载器与前置", "校验与收尾"],
   其他: ["获取版本清单", "下载文件", "校验与收尾"],
 };
 
@@ -153,7 +155,8 @@ function TaskCard({ task, meta, Icon, onPause, onResume, onCancel }: TaskCardPro
       : task.totalBytes > 0
         ? Math.min(100, (task.doneBytes / task.totalBytes) * 100)
         : 0;
-  const indeterminate = task.phase === "prepare" && task.totalBytes === 0;
+  const indeterminate =
+    (task.phase === "prepare" || task.phase === "install") && task.totalBytes === 0;
   const steps = STEP_LABELS[meta.category] ?? STEP_LABELS.其他;
   const activeStep =
     task.phase === "done"

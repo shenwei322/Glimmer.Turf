@@ -59,8 +59,8 @@ cargo test --test architecture --locked
 | --- | --- |
 | `#home` | 启动游戏：本地已安装版本列表 + 真实启动（Java 自动匹配；缺少 Java 或版本不足时弹窗说明原因并可一键安装 Temurin JRE）；记住上次选择的实例，没有任何实例时主按钮改为「前往下载中心」 |
 | `#running` | 运行游戏 / 进程管理：总览运行进程数、合计内存、合计 CPU 与最长运行时间；每张进程卡片显示实例真实图标（加载器兜底 + 在线圆点）、加载器标签、PID、运行时长、当前与峰值内存、占整机 CPU、句柄数及内存/CPU 迷你趋势图；每 2 秒自动采样，可手动刷新、查看实时日志、打开实例目录、经确认结束进程；空态可直接前往启动游戏 |
-| `#download` | 下载中心：左侧分类（原版游戏 / Mod / 整合包 / 数据包 / 资源包 / 光影包）、最新版本卡片、正式版 / 预览版 / 远古版 / 愚人节版折叠列表、页内并发任务面板、暂停 / 继续 / 取消；版本文件任务与社区资源文件任务使用各自真实任务 id，可独立暂停、恢复与取消；版本列表整行点击进入详情页，可自定义实例名、选择 Fabric / Quilt 加载器并重复创建同版本的多个实例；资源详情按游戏版本筛选时匹配文件支持的全部版本；搜索加载失败保留已加载列表或展示可原地重试同一页的错误态 |
-| `#versions` | 实例管理：真实扫描本地版本、游戏目录、实例大小与修改时间；网格/列表双视图显示游戏版本、加载器、运行中状态，支持筛选、排序文字切换、搜索空态引导、右键与 `⋯` 菜单；可重命名实例、复制整份实例（mod/存档/配置）、导出 zip 备份与删除；运行中的实例禁止重命名、复制、导出与删除（前后端双重校验），被继承的父实例禁止删除；重命名失败恢复原身份与继承关系，复制失败清理半成品；子页 `#versions/<tab>` = 概览 / Mod / 资源包 / 光影 / 数据包 / 存档 / 日志 / 设置，读取真实文件与日志；运行页跳转日志支持带空格、中文或 `%` 的实例名；旧实例的异步扫描结果不会覆盖当前实例；Mod 页自动检测游戏版本与加载器，只显示兼容当前实例的 Mod，不兼容项隐藏并提示数量（不删除文件） |
+| `#download` | 下载中心：左侧分类（原版游戏 / Mod / 整合包 / 数据包 / 资源包 / 光影包）、最新版本卡片、正式版 / 预览版 / 远古版 / 愚人节版折叠列表、页内并发任务面板、暂停 / 继续 / 取消；版本文件任务与社区资源文件任务使用各自真实任务 id，可独立暂停、恢复与取消；版本列表整行点击进入详情页，可自定义实例名、选择 Fabric / Quilt / Forge / NeoForge / LegacyFabric / Babric / OptiFine / LiteLoader 加载器并重复创建同版本的多个实例，加载器安装作为后台任务出现在下载队列；资源详情按游戏版本筛选时匹配文件支持的全部版本；搜索加载失败保留已加载列表或展示可原地重试同一页的错误态 |
+| `#versions` | 实例管理：真实扫描本地版本、游戏目录、实例大小与修改时间；网格/列表双视图显示游戏版本、加载器、运行中状态，支持筛选、排序文字切换、搜索空态引导、右键与 `⋯` 菜单；可重命名实例、复制整份实例（mod/存档/配置）、导出 zip 备份与删除；运行中的实例禁止重命名、复制、导出与删除（前后端双重校验），被继承的父实例禁止删除；重命名失败恢复原身份与继承关系，复制失败清理半成品；子页 `#versions/<tab>` = 概览 / Mod / 资源包 / 光影 / 数据包 / 存档 / 游戏配置 / 日志 / 设置，读取真实文件与日志；「游戏配置」编辑 `options.txt` 键值、`servers.dat` 服务器列表并扫描局域网世界；运行页跳转日志支持带空格、中文或 `%` 的实例名；旧实例的异步扫描结果不会覆盖当前实例；Mod 页自动检测游戏版本与加载器，只显示兼容当前实例的 Mod，不兼容项隐藏并提示数量（不删除文件） |
 | `#account` | 账户管理：离线账户、微软账户（设备码授权）与第三方 Yggdrasil 账户、切换、删除、真实 UUID；离线账户只改用户名时交给后端按 OfflinePlayer 重算 UUID，仅手动改动 UUID 字段才覆盖，微软 / 第三方账户不提交只读 UUID；改名产生新 id 后详情路由同步跟随；新增、切换、改名、删除后侧栏与首页账户卡立即刷新 |
 | `#settings` | 设置：子页 `#settings/<section>` = 启动器设置 / 启动器外观 / Java 运行时 / 日志与诊断 / 关于；连续修改排队落盘并合并，保存失败回滚到最近确认值；恢复默认同时重置后端设置项、主题色与背景图；自定义下载源在没有预设地址时也可选择并填写；滑块支持指针与键盘提交；测试翻译结果在切换接口后清空 |
 
@@ -116,11 +116,19 @@ cargo test --test architecture --locked
 
 ## 加载器
 
-- Fabric / Quilt：读取 Fabric 与 Quilt Meta 的 profile JSON，写入 `versions/<id>/<id>.json` 并下载全部依赖库，`inheritsFrom` 指向已安装的原版。
-- 前置条件：目标原版版本必须已安装，否则提示先安装原版。
+- Fabric / Quilt / LegacyFabric / Babric：读取对应 Meta 的 profile JSON，写入 `versions/<id>/<id>.json` 并下载全部依赖库，`inheritsFrom` 指向已安装的原版。Fabric Meta 按下载源偏好在 BMCLAPI 与官方源之间排序并保留另一侧兜底；Quilt Meta 以官方源优先（BMCLAPI 的 `quilt-meta` 路径当前 404，仅保留为兜底）。
+- Fabric 自动把 `fabric-api`，Quilt 自动把 `qsl` 从 Modrinth 下载到实例的 `mods/`（官方 API 失败切 MCIM 镜像）；前置模组解析或下载失败会中止安装。
+- LegacyFabric / Babric 的 profile 库只有 `name` / `url` 且带 `natives` 映射时（如 `lwjgl-platform`），按当前系统追加 `natives-windows` / `natives-osx` / `natives-linux` classifier 后下载。
+- 启动参数与下载产物对齐：classpath 对上述 natives-only 库使用 classifier 文件名；Babric 使用的 `${auth_session}` 占位符按离线 `-`、在线 `token:<access_token>:<uuid>` 展开。
+- 下载中心选择加载器后只发起一个后台任务：缺少目标原版时由同一任务先补全原版版本 JSON、客户端 jar、依赖库与资源，再安装加载器；任务共用下载队列的进度、暂停、继续与取消。安装失败或取消时清理本次新建的实例目录。
 - 实例名：安装时写入详情页填写的实例名（默认取版本号，重名自动加 `-2`、`-3`），同一原版版本可创建多个不同实例。
 - 加载器识别：按 `mainClass` 与 `libraries` 的包名判断，实例名可自由命名而不影响识别。
-- Forge / NeoForge：由启动器解包官方 installer、下载依赖并执行 processors，详见 ADR-033。下载 installer 后先取其 Maven 同目录 `.sha1` 并校验，再写入暂存目录、解包或执行 processor。
+- Forge / NeoForge：由启动器解包官方 installer、下载依赖并执行 processors，详见 ADR-033 与 ADR-051。installer 候选包含官方 Maven、BMCLAPI Maven 与 NeoForge ForgeCDN，下载后按 Maven 同目录 `.sha1` 校验；NeoForge 1.20.1 使用 `net/neoforged/forge` 坐标。
+- Legacy Forge installer（无 processors）不要求 `data/client.lzma`：版本模板回退 `install_profile.versionInfo`，从安装包 `install.filePath` 或 `maven/{MavenToPath(path)}` 提取内置 Forge jar 落盘到 `libraries/`；1.7.10 等双后缀时代在用户传入裸版本号时自动补 `-<mc>` 安装器候选。
+- Forge / NeoForge 的 processor 依赖缺失时按 Maven 坐标从配置源与官方仓库补齐；`outputs` 按 install_profile 的占位符对象展开并用声明 SHA1 核对。所需 Java 大版本取原版版本 JSON 的 `javaVersion.majorVersion`。
+- OptiFine：`list_loader_versions` 从 BMCLAPI `/optifine/<mc>` 获取 `type`/`patch` 列表并按补丁号排序，版本键为 `<type>-<patch>`（如 `HD_U-C5`、`HD_U-I6`、`HD_U_I5-pre4`）。安装时下载对应安装包并校验为 ZIP/JAR，确保 1.12 `launchwrapper-1.12.jar`（libraries.minecraft.net，回退 Sponge 仓库），以 `java -cp <installer> optifine.Patcher <vanilla jar> <installer> <patched jar>` 生成 `libraries/optifine/OptiFine/<mc>_<type>_<patch>/OptiFine-<mc>_<type>_<patch>.jar`，复制实例客户端 JAR 并写入独立 `inheritsFrom` JSON：旧版父清单保留 `minecraftArguments` 并追加 `--tweakClass optifine.OptiFineTweaker`，现代清单在 `arguments.game` 追加同项；`mainClass` 固定为 `net.minecraft.launchwrapper.Launch`。冲突的实例名先清洗，失败仅清理本次新建实例目录。
+- LiteLoader：版本列表接受 BMCLAPI 数组与单对象两种响应，统一取 `build.version`（缺省用顶层 `version`），支持 `1.7.10`–`1.12.2` 等旧版；安装下载 `com.mumfrey:liteloader:<version>` 核心 JAR（元数据声明 MD5 时校验），其余 `build.libraries` 无 URL 时走 Sponge Maven，并落盘到公共 `libraries/`；写出 `inheritsFrom` 清单，旧版用 `minecraftArguments`、现代用 `arguments.game` 追加 `build.tweakClass`（缺省 `com.mumfrey.liteloader.launch.LiteLoaderTweaker`），`mainClass` 为 launchwrapper。下载统一走任务的进度/暂停/取消，失败仅清理新建实例目录。
+- Cleanroom 及其它未实现的加载器不在下载中心提供；加载器识别覆盖 `OptiFine` 与 `LiteLoader`，实例图标回落到金砧图标。
 
 ## 启动
 
@@ -132,6 +140,8 @@ cargo test --test architecture --locked
 - 游戏输出写入 `versions/<实例>/logs/turf-launcher.log`，Minecraft 自身日志仍在 `versions/<实例>/logs/latest.log`。启动日志达到 5 MiB 时在下次启动前轮转为 `turf-launcher.log.1`（仅保留一份备份），日志尾部与弹窗只读取文件末尾最多 1 MiB，避免整文件载入内存。每个游戏进程有独立监视线程：启动后等待 1.5 秒确认进程仍存活，秒退会直接作为启动失败返回退出码与日志归因；运行期间退出会发出 `game://exited`，记录退出码并自动分析异常退出日志，界面显示异常原因、处理建议与会话日志尾部，正常退出只移除运行项。启动前为缺失语言的 `options.txt` 补默认项时，仅在两项都缺失时原子写入；读取失败（非 UTF-8 或被占用）会跳过补全并保留原文件，已有两项时不再重写。
 - 启动前检查、JVM 参数和界面展示共用后端的运行时内存解析：自动模式取可用物理内存的一半，向下取整到 1 GiB 并限制在 2–16 GiB，读取失败回退 4 GiB；自定义模式和实例内存覆盖优先。设置页、首页、预检与真正传给 JVM 的 `-Xmx` 使用同一结果；同一实例不允许重复启动。`start_game` 在账户刷新前先登记启动中实例占位，删除、重命名等操作同时检查运行中与启动中；并发或取消后立即重试不会创建第二个进程。预检在「校验文件」开启时对依赖与资源做 SHA1 校验，逐个核对旧版 natives 解压文件是否齐全，并按与启动一致的刷新计划检查账户是否就绪。
 - 实例隔离兼容旧配置：显式写入 `turf.json` 的 `isolated:false` 的旧实例继续使用全局游戏目录，资源页与日志分析读取同一根目录；新实例或缺失标记的实例固定使用 `versions/<实例>`。实例概览会显示「旧版兼容」。
+- 游戏配置：`read_game_options` / `set_game_option` 读取当前实例 `options.txt`（隔离实例在 `versions/<id>/options.txt`，其它在游戏根），解析同时接受 `key:value` 与旧 `key=value`，写回统一 `key:value`，保留未知键、注释、空行与值内冒号/等号；非法键或含换行/NUL 的值被拒绝，写入由模块内同目录临时文件 + `MoveFileExW`（Windows）原子替换。`list_game_servers` / `add_game_server` / `remove_game_server` 读写 `servers.dat`（gzip 压缩 NBT，同时接受兼容裸 NBT），根 compound 除 `servers` 外字段、根名与每条服务器未知字段均保留；按 `address`（忽略 ASCII 大小写）原位更新首条、合并新增或删除全部匹配；完整支持 12 种 NBT 标签与 Java Modified UTF-8（含 emoji/NUL）。`discover_lan_worlds` 在阻塞线程监听 `224.0.0.0:4445` UDP 组播，解析 `[MOTD]…[/MOTD][AD]port[/AD]` 并按源地址/IPv6 方括号格式化显示地址；未实现 SRV 查询。
+- 离线账户 UUID 使用 Java `UUID.nameUUIDFromBytes(("OfflinePlayer:"+name).getBytes(UTF_8))` 的 **MD5** 规则并设置 version 3 / RFC 4122 variant（`Player → a01e3843-e521-3998-958a-f459800e4d11`）；旧 SHA-1 实现已移除。
 - 首页启动可取消：补全等待阶段取消会停止前端后续流程，并调用后端取消当前实例的补全任务；只读预检请求不能中断，但返回结果会被丢弃。提交 `start_game` 请求后取消按钮立即禁用，避免进程已创建却被界面隐藏。
 - 首页与实例页的启动按钮调用同一命令；运行页通过 `game_process_stats` 读取真实 PID、工作集/峰值/提交内存、占整机 CPU（两次采样归一化到逻辑核数，首次为 `—`）与句柄数，并保留约 48 秒的内存/CPU 趋势；每个进程独立采样与展示。结束进程需二次确认：Windows 下每个游戏进程加入独立 Job Object，先向该 PID 的可见窗口发送 `WM_CLOSE` 并最多等待 2 秒优雅退出；超时后优先 `TerminateJobObject` 清理整棵进程树，再回退 `taskkill /T /F` 或直接终止子进程，随后等待监视线程确认退出并清理运行项。
 

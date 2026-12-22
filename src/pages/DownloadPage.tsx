@@ -19,9 +19,9 @@ import {
   Palette,
   Puzzle,
   RefreshCw,
+  RotateCw,
   SlidersHorizontal,
   Sun,
-  X,
 } from "lucide-react";
 import { BackLink } from "../components/BackLink";
 import { useConfirm } from "../lib/confirm";
@@ -78,6 +78,8 @@ const LOADER_DISPLAY: Record<string, string> = {
   forge: "Forge",
   neoforge: "NeoForge",
   quilt: "Quilt",
+  optifine: "OptiFine",
+  liteloader: "LiteLoader",
 };
 
 const NAV: {
@@ -230,6 +232,10 @@ const LOADERS: { id: string; label: string; note: string; available: boolean }[]
   { id: "quilt", label: "Quilt", note: "选择加载器版本后安装", available: true },
   { id: "forge", label: "Forge", note: "选择加载器版本后安装", available: true },
   { id: "neoforge", label: "NeoForge", note: "选择加载器版本后安装", available: true },
+  { id: "legacyfabric", label: "LegacyFabric", note: "旧版本 Fabric 分支", available: true },
+  { id: "babric", label: "Babric", note: "Beta 版 Fabric 分支", available: true },
+  { id: "optifine", label: "OptiFine", note: "独立光影/优化补丁，需要 Java", available: true },
+  { id: "liteloader", label: "LiteLoader", note: "旧版轻量模组加载器（1.7.10–1.12.2）", available: true },
 ];
 
 function groupOf(version: VersionEntry): VersionGroup {
@@ -590,7 +596,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   const lastPointer = useRef({ x: 0, y: 0 });
   const rootRef = useRef<HTMLDivElement>(null);
   const loaderSeq = useRef(0);
-  const cancelWait = useRef(false);
   /// 用户手动改过实例名后，切换加载器不再覆盖名称。
   const nameEdited = useRef(false);
   const detailRef = useRef<HTMLDivElement>(null);
@@ -1316,46 +1321,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     void loadLoaderVersions(id, draftId);
   };
 
-  // 加载器只能叠加在已安装的原版上，缺基础版本时先把原版下载完再装加载器，
-  // 否则用户要在两个入口之间手动跑两遍。
-  const ensureBaseInstalled = async (gameVersion: string) => {
-    const hasBase = async () =>
-      (await downloadApi.listInstalled()).some((entry) => entry.id === gameVersion);
-    if (await hasBase()) return;
-
-    onToast(`正在下载 ${gameVersion} 原版，完成后自动安装加载器`);
-    // 基础原版是所有实例共享的，不隔离。
-    await downloadApi.start(gameVersion, gameVersion, false);
-    flyToTasks();
-
-    // 最多等 15 分钟；用户可在弹窗里点「取消等待」提前结束，原版下载会留在队列里继续。
-    const deadline = Date.now() + 15 * 60 * 1000;
-    while (Date.now() < deadline) {
-      if (cancelWait.current) {
-        throw new Error("已取消等待，原版仍在下载队列中继续下载");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      if (await hasBase()) {
-        refreshInstalled();
-        return;
-      }
-      const tasks = await downloadApi.listTasks();
-      const task = tasks.find((item) => item.versionId === gameVersion);
-      if (!task) {
-        if (await hasBase()) {
-          refreshInstalled();
-          return;
-        }
-        throw new Error(`${gameVersion} 原版没有下载完成，请到下载队列查看`);
-      }
-      if (task.error) throw new Error(task.error);
-      if (task.phase === "cancelled") {
-        throw new Error(`${gameVersion} 原版下载已取消`);
-      }
-    }
-    throw new Error(`${gameVersion} 原版下载超时，请到下载队列查看进度`);
-  };
-
   const installLoader = async () => {
     if (!loaderPick || !loaderVersion) return;
     const gameVersion = draftId.trim();
@@ -1363,33 +1328,31 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
       onToast("请先选择游戏版本");
       return;
     }
-    cancelWait.current = false;
     setLoaderBusy(true);
     try {
-      await ensureBaseInstalled(gameVersion);
-      if (cancelWait.current) {
-        throw new Error("已取消安装");
-      }
       const name = instanceName.trim();
-      const versionId = await downloadApi.installLoader(
+      const taskId = await downloadApi.startLoaderInstall(
         loaderPick.id,
         gameVersion,
         loaderVersion,
         name || undefined,
         settings?.isolated ?? true
       );
-      onToast(`已创建实例：${versionId}`);
-      refreshInstalled();
-      setInstallDone(`已创建实例：${versionId}`);
-      window.setTimeout(() => {
-        setInstallDone("");
-        setLoaderKind("vanilla");
-        setDetail(null);
-      }, 1200);
+      taskMeta.current.set(taskId, {
+        title: `安装 ${loaderPick.label} ${loaderVersion}（${taskId}）`,
+        category: "加载器",
+        gameVersion,
+        createdAt: Date.now(),
+        iconUrl: "",
+      });
+      onToast(`已加入下载队列：${taskId}`);
+      flyToTasks();
+      setInstallDone(`已加入下载队列：${taskId}`);
+      setLoaderKind("vanilla");
+      setDetail(null);
     } catch (error) {
       onToast(errorText(error));
     } finally {
-      cancelWait.current = false;
       setLoaderBusy(false);
     }
   };
@@ -2534,8 +2497,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         open={detail !== null}
         title={detail ? `安装 ${detail.id}` : "安装游戏"}
         onClose={() => {
-          // 关闭弹窗等同于取消等待，避免后台一直占着按钮状态。
-          if (loaderBusy) cancelWait.current = true;
           setInstallDone("");
           setDetail(null);
         }}
@@ -2662,7 +2623,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                 type="button"
                 className="btn outline"
                 onClick={() => {
-                  if (loaderBusy) cancelWait.current = true;
                   setInstallDone("");
                   setDetail(null);
                 }}
@@ -2672,15 +2632,11 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
               <button
                 type="button"
                 className="btn primary"
-                disabled={installDone === "" && loaderPick !== null && !loaderVersion}
+                disabled={loaderBusy || (installDone === "" && loaderPick !== null && !loaderVersion)}
                 onClick={() => {
                   if (installDone) {
                     setInstallDone("");
                     setDetail(null);
-                    return;
-                  }
-                  if (loaderBusy) {
-                    cancelWait.current = true;
                     return;
                   }
                   void (loaderPick ? installLoader() : startFromDetail());
@@ -2693,8 +2649,8 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                   </>
                 ) : loaderBusy ? (
                   <>
-                    <X size={15} />
-                    取消等待
+                    <RotateCw size={15} className="animate-spin" />
+                    正在加入队列
                   </>
                 ) : (
                   <>
@@ -2707,7 +2663,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
 
             {loaderBusy && (
               <p className="dl-install-progress">
-                正在准备游戏文件与加载器，可以随时取消等待；已开始的原版下载会留在下载队列继续。
+                正在创建后台安装任务，完成后可在下载队列查看进度、暂停或取消。
               </p>
             )}
           </div>

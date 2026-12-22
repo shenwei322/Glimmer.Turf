@@ -1,11 +1,6 @@
-use std::{
-    fs::File,
-    io::{self, Read},
-    path::Path,
-};
+use std::path::Path;
 
 use serde_json::Value;
-use sha1::{Digest, Sha1};
 
 pub(crate) struct Placeholders<'a> {
     pub game_dir: &'a Path,
@@ -197,57 +192,6 @@ pub(crate) fn runs_on_client(processor: &Value) -> bool {
         .any(|side| side.to_ascii_lowercase() == "client")
 }
 
-fn sha1_of_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha1::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
-}
-
-/// 已完成的 processor 可以直接跳过：任一输出文件存在且 SHA1 与声明一致。
-pub(crate) fn outputs_satisfied(processor: &Value, library_dir: &Path) -> bool {
-    let outputs = match processor.get("outputs").and_then(Value::as_array) {
-        Some(outputs) if !outputs.is_empty() => outputs,
-        _ => return false,
-    };
-
-    for output in outputs {
-        let coords = match output.get("jar").and_then(Value::as_str) {
-            Some(coords) => coords,
-            None => continue,
-        };
-        let rel = match maven_path(coords) {
-            Some(rel) => rel,
-            None => continue,
-        };
-        let path = library_dir.join(rel);
-        if !path.is_file() {
-            continue;
-        }
-        let expected = output
-            .get("sha1")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if expected.is_empty() {
-            return true;
-        }
-        match sha1_of_file(&path) {
-            Ok(actual) if actual == expected => return true,
-            _ => {}
-        }
-    }
-
-    false
-}
-
 pub(crate) fn classpath_for(
     processor: &Value,
     library_dir: &Path,
@@ -281,7 +225,6 @@ pub(crate) fn classpath_for(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::fs;
 
     fn placeholders() -> Placeholders<'static> {
         Placeholders {
@@ -544,102 +487,5 @@ mod tests {
         assert!(err.contains("bogus"), "{err}");
         let processor = json!({ "jar": "g:a:1", "classpath": [42] });
         assert!(classpath_for(&processor, lib).is_err());
-    }
-
-    fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("turf-processors-{}-{}", std::process::id(), name));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn write_output(dir: &Path, rel: &str, content: &str) -> std::path::PathBuf {
-        let path = dir.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, content).unwrap();
-        path
-    }
-
-    fn sha1_text(content: &str) -> String {
-        let mut hasher = Sha1::new();
-        hasher.update(content.as_bytes());
-        format!("{:x}", hasher.finalize())
-    }
-
-    #[test]
-    fn outputs_satisfied_false_when_missing() {
-        let dir = temp_dir("missing");
-        let processor = json!({ "outputs": [{ "jar": "g:a:1", "sha1": "x" }] });
-        assert!(!outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_true_when_sha1_matches() {
-        let dir = temp_dir("match");
-        write_output(&dir, "g/a/1/a-1.jar", "hello");
-        let processor = json!({ "outputs": [{ "jar": "g:a:1", "sha1": sha1_text("hello") }] });
-        assert!(outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_true_when_sha1_uppercase() {
-        let dir = temp_dir("upper");
-        write_output(&dir, "g/a/1/a-1.jar", "hello");
-        let processor =
-            json!({ "outputs": [{ "jar": "g:a:1", "sha1": sha1_text("hello").to_uppercase() }] });
-        assert!(outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_true_without_sha1() {
-        let dir = temp_dir("nosha");
-        write_output(&dir, "g/a/1/a-1.jar", "anything");
-        let processor = json!({ "outputs": [{ "jar": "g:a:1" }] });
-        assert!(outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_false_when_sha1_mismatch() {
-        let dir = temp_dir("mismatch");
-        write_output(&dir, "g/a/1/a-1.jar", "hello");
-        let processor = json!({ "outputs": [{ "jar": "g:a:1", "sha1": sha1_text("other") }] });
-        assert!(!outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_false_without_outputs() {
-        let dir = temp_dir("nooutputs");
-        assert!(!outputs_satisfied(&json!({}), &dir));
-        assert!(!outputs_satisfied(&json!({ "outputs": [] }), &dir));
-        assert!(!outputs_satisfied(&json!({ "outputs": "x" }), &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_any_output_counts() {
-        let dir = temp_dir("any");
-        write_output(&dir, "g/b/2/b-2.jar", "hello");
-        let processor = json!({
-            "outputs": [
-                { "jar": "g:a:1", "sha1": "x" },
-                { "jar": "g:b:2", "sha1": sha1_text("hello") }
-            ]
-        });
-        assert!(outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn outputs_satisfied_skips_bad_entries() {
-        let dir = temp_dir("badentry");
-        let processor = json!({ "outputs": [{ "jar": "bogus" }, { "jar": 42 }] });
-        assert!(!outputs_satisfied(&processor, &dir));
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

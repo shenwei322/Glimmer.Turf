@@ -519,17 +519,16 @@ pub fn launch_environment(state: State<'_, AppState>, version_id: String) -> Lau
         Ok(found) => java::required_major(&found.json, &version_id),
         Err(_) => java::required_major(&serde_json::Value::Null, &version_id),
     };
-    let (java_ok, java_message) = if manifest.is_ok() {
-        match java::pick(&effective.java_path, required_java) {
+    let (java_ok, java_message) = match &manifest {
+        Ok(found) => match launch::pick_java(&found.json, &effective.java_path, required_java) {
             Ok(info) => (
                 true,
                 format!("Java {} · {} 已就绪", info.major, info.version),
             ),
             Err(message) => (false, message),
-        }
-    } else {
+        },
         // 版本文件本身无法解析时 `start_game` 会停在解析阶段，不能把问题归因到 Java。
-        (true, String::new())
+        Err(_) => (true, String::new()),
     };
     LaunchEnvironment {
         version_id,

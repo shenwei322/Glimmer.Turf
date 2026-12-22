@@ -1023,6 +1023,9 @@ mod tests {
             "quilt-loader-0.23.1-1.20.1",
             "fabric-loader-0.20.1-1.12.2",
             "fabric-loader-0.20.1-b1.7.3",
+            "1.12.2-OptiFine_HD_U_C5",
+            "1.20.1-OptiFine_HD_U_I6",
+            "1.12.2-LiteLoader-1.12.2-SNAPSHOT",
         ];
         for id in ids {
             let Ok(patch) = crate::version::patch::build(&settings, id) else {
@@ -1033,6 +1036,26 @@ mod tests {
             let leftover: Vec<&String> = args.iter().filter(|arg| arg.contains("${")).collect();
             assert!(leftover.is_empty(), "{id} 存在未替换占位符：{leftover:?}");
             let joined = args.join(" ");
+            if id.contains("OptiFine") {
+                assert!(
+                    joined.contains("--tweakClass optifine.OptiFineTweaker"),
+                    "{id} 缺少 OptiFine tweaker：{joined}"
+                );
+                assert!(
+                    joined.contains("OptiFine-") && joined.contains(".jar"),
+                    "{id} 的 classpath 缺少 OptiFine 库：{joined}"
+                );
+            }
+            if id.contains("LiteLoader") {
+                assert!(
+                    joined.contains("--tweakClass com.mumfrey.liteloader.launch.LiteLoaderTweaker"),
+                    "{id} 缺少 LiteLoader tweaker：{joined}"
+                );
+                assert!(
+                    joined.contains("liteloader-1.12.2-SNAPSHOT.jar"),
+                    "{id} 的 classpath 缺少 LiteLoader 核心：{joined}"
+                );
+            }
             if id == "fabric-loader-0.20.1-1.12.2" || id == "fabric-loader-0.20.1-b1.7.3" {
                 let suffix = format!("-{}.jar", {
                     if cfg!(target_os = "windows") {

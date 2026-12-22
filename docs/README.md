@@ -43,7 +43,7 @@
 - [ADR-049：P3 阶段后端取消与进程树优雅收尾](decisions/ADR-049-P3阶段后端取消与进程树优雅收尾.md) — 补全取消调用后端 cancel；Windows 游戏进程加入独立 Job Object，先 WM_CLOSE 等待 2 秒再 TerminateJobObject/taskkill/直接终止回退，并同步 Flint Core
 - [ADR-050：P4 阶段发布前缺陷收口与实机验收](decisions/ADR-050-P4阶段发布前缺陷收口与实机验收.md) — 大文件分段跨度块对齐与防停滞；账户局部解密失败/损坏备份/原子写；启动中占位防并发；CurseForge SHA1 与长度校验；整合包取消优先；options.txt 与外部链接防护；installer SHA1；前端零警告与按需拆包；真实 Minecraft 26.3 启动/优雅停止/失败路径验收
 - [ADR-051：统一版本下载与加载器安装流水线](decisions/ADR-051-统一版本下载与加载器安装流水线.md) — 加载器安装登记为后台下载任务，缺少原版时同任务补全；Fabric/Quilt 自动安装前置，加载器 Meta、安装器与库支持镜像兜底，Forge/NeoForge processors 补依赖下载与实际输出校验
-- [ADR-052：Rust 内核生态补齐与正确性加固](decisions/ADR-052-Rust内核生态补齐与正确性加固.md) — 修正离线 UUID 为 MD5 规则；新增 options.txt/servers.dat 读写与 LAN 发现；OptiFine/LiteLoader 安装器、识别与下载中心入口；不引入 .NET 双运行时
+- [ADR-052：Rust 内核生态补齐与正确性加固](decisions/ADR-052-Rust内核生态补齐与正确性加固.md) — 修正离线 UUID 为 MD5 规则；新增 options.txt/servers.dat 读写与 LAN 发现；OptiFine/LiteLoader 安装器、识别与下载中心入口；补现代 OptiFine 内嵌 launchwrapper-of、加载器实例 natives 与旧版 LaunchWrapper 的 Java 8 启动前检查；不引入 .NET 双运行时
 
 ## 结构与约定
 

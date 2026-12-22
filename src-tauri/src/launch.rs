@@ -199,6 +199,101 @@ impl GameHandle {
 
 pub type GameState = Arc<Mutex<Vec<Arc<GameHandle>>>>;
 
+/// 启动事件出口：生产环境转发到 Tauri 事件，测试/独立宿主可直接收集。
+pub trait LaunchEmitter: Send + Sync + 'static {
+    fn emit_stage(&self, event: pipeline::StageEvent);
+    fn emit_log(&self, line: LogLine);
+    fn emit_exit(&self, exit: &GameExit);
+}
+
+impl LaunchEmitter for tauri::AppHandle {
+    fn emit_stage(&self, event: pipeline::StageEvent) {
+        let _ = self.emit("game://stage", event);
+    }
+
+    fn emit_log(&self, line: LogLine) {
+        let _ = self.emit("game://log", line);
+    }
+
+    fn emit_exit(&self, exit: &GameExit) {
+        let _ = self.emit("game://exited", exit);
+    }
+}
+
+/// 旧版 LaunchWrapper（1.x）在 Java 9+ 上会把 AppClassLoader 强转成 URLClassLoader 而失败。
+/// 只有带 `optifine:launchwrapper-of:` 的现代 OptiFine 包装器可在新 Java 上运行。
+pub(crate) fn requires_java8_wrapper(json: &serde_json::Value) -> bool {
+    if json.get("mainClass").and_then(serde_json::Value::as_str)
+        != Some("net.minecraft.launchwrapper.Launch")
+    {
+        return false;
+    }
+    let Some(libraries) = json.get("libraries").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    let bundled_modern = libraries.iter().any(|library| {
+        library
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.starts_with("optifine:launchwrapper-of:"))
+    });
+    if bundled_modern {
+        return false;
+    }
+    libraries.iter().any(|library| {
+        library
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.starts_with("net.minecraft:launchwrapper:"))
+            || library
+                .pointer("/downloads/artifact/path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| path.contains("launchwrapper-"))
+    })
+}
+
+/// 选择满足版本要求且与旧版包装器兼容的 Java；不兼容时给出可操作的错误而不是让游戏进程崩溃。
+pub(crate) fn pick_java(
+    json: &serde_json::Value,
+    configured: &str,
+    required: u32,
+) -> Result<java::JavaInfo, String> {
+    let runtime = java::pick(configured, required)?;
+    ensure_java_compatible(json, &runtime)?;
+    Ok(runtime)
+}
+
+fn ensure_java_compatible(
+    json: &serde_json::Value,
+    runtime: &java::JavaInfo,
+) -> Result<(), String> {
+    if requires_java8_wrapper(json) && runtime.major > 8 {
+        return Err(format!(
+            "该实例使用旧版 LaunchWrapper，只能使用 Java 8 启动；当前选中的是 Java {}（{}）。请安装 Java 8 并在实例设置或全局设置中指定其 java.exe",
+            runtime.major, runtime.path
+        ));
+    }
+    Ok(())
+}
+
+/// 加载器子实例与父版本共享库，但旧版 LWJGL 只从实例目录下的 natives 读取本地库；
+/// 启动前把合并清单中当前平台的 native jar 解压到实例目录，避免加载器实例缺 DLL 秒退。
+fn ensure_instance_natives(patch: &crate::version::patch::LaunchPatch) -> Result<(), String> {
+    let libraries_dir = patch.game_dir.join("libraries");
+    let natives = crate::download::native_jars_of(&patch.json, &libraries_dir);
+    if natives.is_empty() {
+        return Ok(());
+    }
+    let target = patch.version_dir.join("natives");
+    let missing = crate::download::missing_native_files(&natives, &target)
+        .map_err(|error| format!("检查实例本地库失败：{error}"))?;
+    if missing > 0 {
+        crate::download::extract_natives(&natives, &target)
+            .map_err(|error| format!("解压实例本地库失败：{error}"))?;
+    }
+    Ok(())
+}
+
 pub fn launch(
     app: &tauri::AppHandle,
     game: &GameState,
@@ -206,18 +301,31 @@ pub fn launch(
     account: &LaunchAccount,
     version_id: &str,
 ) -> Result<GameStatus, String> {
-    let handle = app.clone();
+    launch_with_emitter(app.clone(), game, settings, account, version_id)
+}
+
+/// 与 [`launch`] 相同，但允许任意 [`LaunchEmitter`]（独立宿主、集成测试不依赖 Tauri 运行时）。
+pub(crate) fn launch_with_emitter<E: LaunchEmitter>(
+    emitter: E,
+    game: &GameState,
+    settings: &Settings,
+    account: &LaunchAccount,
+    version_id: &str,
+) -> Result<GameStatus, String> {
+    let emitter = Arc::new(emitter);
+    let stage_emitter = emitter.clone();
     let mut reporter = pipeline::Reporter::new(version_id, move |event| {
-        let _ = handle.emit("game://stage", event);
+        stage_emitter.emit_stage(event);
     });
 
     let patch = reporter.step("resolve", || {
         crate::version::patch::build(settings, version_id)
     })?;
     let runtime = reporter.step("java", || {
-        java::pick(&patch.settings.java_path, patch.required_java)
+        pick_java(&patch.json, &patch.settings.java_path, patch.required_java)
     })?;
     let args = reporter.step("arguments", || {
+        ensure_instance_natives(&patch)?;
         args::build(&patch, &patch.settings, account)
     })?;
     // 首次进入游戏时直接落到简体中文，并关闭辅助功能引导页。
@@ -237,7 +345,7 @@ pub fn launch(
 
     if let Some(stream) = child.stdout.take() {
         spawn_log_reader(
-            app.clone(),
+            emitter.clone(),
             version.clone(),
             pid,
             stream,
@@ -251,7 +359,7 @@ pub fn launch(
     }
     if let Some(stream) = child.stderr.take() {
         spawn_log_reader(
-            app.clone(),
+            emitter.clone(),
             version.clone(),
             pid,
             stream,
@@ -275,7 +383,7 @@ pub fn launch(
         .unwrap_or_else(|error| error.into_inner())
         .push(handle.clone());
 
-    let monitor_app = app.clone();
+    let monitor_emitter = emitter.clone();
     let monitor_game = game.clone();
     let monitor_handle = handle.clone();
     let monitor_version = version_id.to_owned();
@@ -284,7 +392,7 @@ pub fn launch(
         .name(format!("game-monitor-{pid}"))
         .spawn(move || {
             monitor_process(
-                monitor_app,
+                monitor_emitter,
                 monitor_game,
                 monitor_handle,
                 monitor_version,
@@ -494,8 +602,8 @@ fn watch_child(handle: &GameHandle) -> (Option<i32>, String) {
     }
 }
 
-fn monitor_process(
-    app: tauri::AppHandle,
+fn monitor_process<E: LaunchEmitter>(
+    emitter: Arc<E>,
     game: GameState,
     handle: Arc<GameHandle>,
     version_id: String,
@@ -530,7 +638,7 @@ fn monitor_process(
         .unwrap_or_else(|error| error.into_inner())
         .retain(|item| !Arc::ptr_eq(item, &handle));
     if announce {
-        let _ = app.emit("game://exited", &exit);
+        emitter.emit_exit(&exit);
     }
 }
 
@@ -681,8 +789,8 @@ fn local_stamp() -> String {
 
 /// 游戏进程的 stdout/stderr 同时写入 turf-launcher.log 并通过事件推给界面；
 /// 事件在读取线程里发，避免阻塞启动命令返回。
-fn spawn_log_reader(
-    app: tauri::AppHandle,
+fn spawn_log_reader<E: LaunchEmitter>(
+    emitter: Arc<E>,
     version_id: String,
     pid: u32,
     stream: impl Read + Send + 'static,
@@ -714,15 +822,12 @@ fn spawn_log_reader(
                         let _ = writeln!(file, "{line}");
                     }
                     if !line.is_empty() {
-                        let _ = app.emit(
-                            "game://log",
-                            LogLine {
-                                version_id: version_id.clone(),
-                                pid,
-                                line,
-                                stream: kind.to_owned(),
-                            },
-                        );
+                        emitter.emit_log(LogLine {
+                            version_id: version_id.clone(),
+                            pid,
+                            line,
+                            stream: kind.to_owned(),
+                        });
                     }
                 }
                 Err(_) => break,
@@ -950,6 +1055,151 @@ mod tests {
         assert!(message.contains("调高内存上限"), "{message}");
     }
 
+    struct TestEmitter {
+        stages: Mutex<Vec<pipeline::StageEvent>>,
+        lines: Mutex<Vec<LogLine>>,
+        exits: Mutex<Vec<GameExit>>,
+        wake: Condvar,
+    }
+
+    impl TestEmitter {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                stages: Mutex::new(Vec::new()),
+                lines: Mutex::new(Vec::new()),
+                exits: Mutex::new(Vec::new()),
+                wake: Condvar::new(),
+            })
+        }
+
+        fn wait_exit(&self, timeout: Duration) -> Option<GameExit> {
+            let deadline = Instant::now() + timeout;
+            let mut exits = self.exits.lock().unwrap_or_else(|error| error.into_inner());
+            loop {
+                if let Some(exit) = exits.first() {
+                    return Some(exit.clone());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                let (guard, _) = self
+                    .wake
+                    .wait_timeout(exits, deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|error| error.into_inner());
+                exits = guard;
+            }
+        }
+    }
+
+    impl LaunchEmitter for Arc<TestEmitter> {
+        fn emit_stage(&self, event: pipeline::StageEvent) {
+            self.stages
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(event);
+        }
+
+        fn emit_log(&self, line: LogLine) {
+            self.lines
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(line);
+        }
+
+        fn emit_exit(&self, exit: &GameExit) {
+            self.exits
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(exit.clone());
+            self.wake.notify_all();
+        }
+    }
+
+    /// 真实游戏实例集成测试：设置 TURF_TEST_REAL_LAUNCH_VERSION 后运行已安装的
+    /// OptiFine / LiteLoader 实例，验证真实进程启动、事件、优雅停止与退出状态。
+    #[test]
+    #[ignore = "需要 TURF_TEST_GAME_DIR 与 TURF_TEST_REAL_LAUNCH_VERSION（真实已安装实例），手动运行"]
+    fn real_installed_loader_launches_and_stops() {
+        let Ok(game_dir) = std::env::var("TURF_TEST_GAME_DIR") else {
+            return;
+        };
+        let version =
+            std::env::var("TURF_TEST_REAL_LAUNCH_VERSION").expect("TURF_TEST_REAL_LAUNCH_VERSION");
+        let hold_secs: u64 = std::env::var("TURF_TEST_REAL_LAUNCH_HOLD")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(12);
+        let java_path = std::env::var("TURF_TEST_REAL_LAUNCH_JAVA").unwrap_or_default();
+        let settings = Settings {
+            game_dir,
+            auto_mirror: false,
+            verify_files: false,
+            log_level: "info".to_owned(),
+            java_path,
+            ..Settings::default()
+        };
+        let account = LaunchAccount {
+            username: "Player".to_owned(),
+            uuid: crate::account::offline_uuid("Player"),
+            access_token: String::new(),
+            account_type: "离线账户".to_owned(),
+            server: String::new(),
+        };
+        let game: GameState = Arc::new(Mutex::new(Vec::new()));
+        let emitter = TestEmitter::new();
+        let launched = launch_with_emitter(emitter.clone(), &game, &settings, &account, &version)
+            .unwrap_or_else(|error| panic!("{version} 真实启动失败：{error}"));
+        assert!(launched.pid > 0);
+        assert_eq!(launched.version_id, version);
+        std::thread::sleep(Duration::from_secs(hold_secs));
+        let alive_before_stop = status(&game).iter().any(|item| item.pid == launched.pid);
+        if alive_before_stop {
+            stop(&game, launched.pid)
+                .unwrap_or_else(|error| panic!("{version} 优雅停止失败：{error}"));
+        }
+        let exit = emitter
+            .wait_exit(Duration::from_secs(8))
+            .unwrap_or_else(|| panic!("{version} 未收到 game://exited 事件"));
+        assert_eq!(exit.pid, launched.pid);
+        assert!(
+            exit.stopped,
+            "{version} 未按主动停止收尾：code={:?} error={}",
+            exit.exit_code, exit.error
+        );
+        let stages = emitter
+            .stages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        assert!(
+            stages.iter().any(|event| event.stage == "ready"),
+            "{version} 缺少 ready 阶段"
+        );
+        let log_path = log_path(Path::new(&settings.game_dir), &version);
+        let tail = read_log_tail(&log_path, 300).unwrap_or_default();
+        let joined = tail.join("\n");
+        let evidence = match std::env::var("TURF_TEST_REAL_LAUNCH_EVIDENCE") {
+            Ok(expected) => joined.contains(expected.as_str()),
+            Err(_) => joined.contains("LWJGL") || joined.contains("Minecraft"),
+        };
+        assert!(evidence, "{version} 日志缺少启动证据：\n{joined}");
+        println!(
+            "REAL_LAUNCH version={version} pid={} alive_after_{hold_secs}s={alive_before_stop} exit={:?} stopped={} tail_lines={} stages={} logs={}",
+            launched.pid, exit.exit_code, exit.stopped, tail.len(), stages.len(),
+            emitter.lines.lock().unwrap_or_else(|error| error.into_inner()).len()
+        );
+        for line in tail
+            .iter()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            println!("  {line}");
+        }
+    }
+
     #[test]
     fn rotates_oversized_log_and_keeps_one_backup() {
         let dir = std::env::temp_dir().join(format!("turf-rotate-{}", now_ms()));
@@ -1005,5 +1255,64 @@ mod tests {
         ensure_chinese_language(&dir).expect("unreadable options skipped");
         assert_eq!(fs::read(&path).expect("read invalid"), invalid);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_launchwrapper_is_detected_but_bundled_modern_wrapper_is_not() {
+        let legacy = serde_json::json!({
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "libraries": [
+                { "name": "optifine:OptiFine:1.12.2_HD_U_C5" },
+                { "name": "net.minecraft:launchwrapper:1.12" }
+            ]
+        });
+        assert!(requires_java8_wrapper(&legacy));
+
+        let liteloader = serde_json::json!({
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "libraries": [{ "name": "com.mumfrey:liteloader:1.12.2-SNAPSHOT" }]
+        });
+        // LiteLoader 自身不声明 launchwrapper 时由生成器补的库判断；单独存在不应误报。
+        assert!(!requires_java8_wrapper(&liteloader));
+
+        let modern = serde_json::json!({
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "libraries": [
+                { "name": "optifine:OptiFine:1.20.1_HD_U_I6" },
+                { "name": "optifine:launchwrapper-of:2.3", "downloads": { "artifact": { "path": "optifine/launchwrapper-of/2.3/launchwrapper-of-2.3.jar" } } }
+            ]
+        });
+        assert!(!requires_java8_wrapper(&modern));
+
+        let vanilla = serde_json::json!({
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [{ "name": "net.minecraft:launchwrapper:1.12" }]
+        });
+        assert!(!requires_java8_wrapper(&vanilla));
+    }
+
+    #[test]
+    fn incompatible_legacy_wrapper_reports_java8_requirement_before_spawn() {
+        let json = serde_json::json!({
+            "mainClass": "net.minecraft.launchwrapper.Launch",
+            "libraries": [{ "name": "net.minecraft:launchwrapper:1.12" }]
+        });
+        let java17 = java::JavaInfo {
+            path: "C:/java17/bin/java.exe".to_owned(),
+            version: "17.0.21".to_owned(),
+            major: 17,
+            vendor: "Eclipse Adoptium".to_owned(),
+        };
+        let error = ensure_java_compatible(&json, &java17).expect_err("Java 17 must be rejected");
+        assert!(error.contains("Java 8"), "{error}");
+        assert!(error.contains("Java 17"), "{error}");
+
+        let java8 = java::JavaInfo {
+            path: "C:/java8/bin/java.exe".to_owned(),
+            version: "1.8.0_514".to_owned(),
+            major: 8,
+            vendor: "Eclipse Adoptium".to_owned(),
+        };
+        assert!(ensure_java_compatible(&json, &java8).is_ok());
     }
 }

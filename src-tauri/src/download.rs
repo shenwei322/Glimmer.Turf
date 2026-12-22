@@ -1631,46 +1631,59 @@ fn collect_libraries(
             }
         }
 
-        let Some(natives_map) = library.get("natives").and_then(|value| value.as_object()) else {
-            continue;
-        };
-        let Some(classifier) = natives_map.get(os_name()).and_then(|value| value.as_str()) else {
-            continue;
-        };
-        let classifier = classifier.replace(
-            "${arch}",
-            if cfg!(target_pointer_width = "64") {
-                "64"
-            } else {
-                "32"
-            },
-        );
-        if let Some(native) = library.pointer(&format!("/downloads/classifiers/{classifier}")) {
-            let path = {
-                let declared = string_at(native, "path");
-                if declared.is_empty() {
-                    maven_path(&string_at(library, "name"))
-                        .replace(".jar", &format!("-{classifier}.jar"))
-                } else {
-                    declared
-                }
-            };
-            if path.is_empty() {
-                continue;
-            }
-            let dest = libraries_dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            jobs.push(Job {
-                source: Source::Maven { path },
-                dest: dest.clone(),
-                size: native
-                    .get("size")
-                    .and_then(|value| value.as_u64())
-                    .unwrap_or(0),
-                sha1: string_at(native, "sha1"),
-            });
-            natives.push(NativeJar { jar: dest });
+        if let Some((job, native)) = native_jar_of(library, libraries_dir) {
+            jobs.push(job);
+            natives.push(native);
         }
     }
+}
+
+fn native_jar_of(library: &serde_json::Value, libraries_dir: &Path) -> Option<(Job, NativeJar)> {
+    let natives_map = library.get("natives")?.as_object()?;
+    let classifier = natives_map.get(os_name())?.as_str()?;
+    let classifier = classifier.replace(
+        "${arch}",
+        if cfg!(target_pointer_width = "64") {
+            "64"
+        } else {
+            "32"
+        },
+    );
+    let native = library.pointer(&format!("/downloads/classifiers/{classifier}"))?;
+    let path = {
+        let declared = string_at(native, "path");
+        if declared.is_empty() {
+            maven_path(&string_at(library, "name")).replace(".jar", &format!("-{classifier}.jar"))
+        } else {
+            declared
+        }
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let dest = libraries_dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let job = Job {
+        source: Source::Maven { path },
+        dest: dest.clone(),
+        size: native
+            .get("size")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0),
+        sha1: string_at(native, "sha1"),
+    };
+    Some((job, NativeJar { jar: dest }))
+}
+
+/// 合并后的版本 JSON 中当前平台需要解压的本地库；用于安装器生成的子实例在启动前补齐 natives。
+pub fn native_jars_of(json: &serde_json::Value, libraries_dir: &Path) -> Vec<NativeJar> {
+    let Some(libraries) = json.get("libraries").and_then(|value| value.as_array()) else {
+        return Vec::new();
+    };
+    libraries
+        .iter()
+        .filter(|library| rules_allow(library.get("rules")))
+        .filter_map(|library| native_jar_of(library, libraries_dir).map(|(_, native)| native))
+        .collect()
 }
 
 pub fn extract_natives(natives: &[NativeJar], target: &Path) -> Result<(), String> {
@@ -2902,6 +2915,82 @@ mod tests {
         std::fs::write(target.join("foo.txt"), b"text").unwrap();
         assert_eq!(missing_native_files(&natives, &target).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_jars_of_selects_current_platform_and_respects_rules() {
+        let libraries = PathBuf::from("C:/games/libraries");
+        let json = serde_json::json!({
+            "libraries": [
+                {
+                    "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209",
+                    "rules": [{ "action": "allow" }, { "action": "disallow", "os": { "name": "osx" } }],
+                    "natives": { "windows": "natives-windows", "linux": "natives-linux", "osx": "natives-osx" },
+                    "downloads": {
+                        "classifiers": {
+                            "natives-windows": { "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly-20150209/lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar" },
+                            "natives-linux": { "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly-20150209/lwjgl-platform-2.9.4-nightly-20150209-natives-linux.jar" },
+                            "natives-osx": { "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly-20150209/lwjgl-platform-2.9.4-nightly-20150209-natives-osx.jar" }
+                        }
+                    }
+                },
+                {
+                    "name": "org.lwjgl.lwjgl:lwjgl-platform:2.9.2-nightly-20140822",
+                    "rules": [{ "action": "allow", "os": { "name": "osx" } }],
+                    "natives": { "windows": "natives-windows", "linux": "natives-linux", "osx": "natives-osx" },
+                    "downloads": {
+                        "classifiers": {
+                            "natives-windows": { "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.2-nightly-20140822/lwjgl-platform-2.9.2-nightly-20140822-natives-windows.jar" },
+                            "natives-linux": { "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.2-nightly-20140822/lwjgl-platform-2.9.2-nightly-20140822-natives-linux.jar" },
+                            "natives-osx": { "path": "org/lwjgl/lwjgl/lwjgl-platform/2.9.2-nightly-20140822/lwjgl-platform-2.9.2-nightly-20140822-natives-osx.jar" }
+                        }
+                    }
+                },
+                {
+                    "name": "net.java.jinput:jinput-platform:2.0.5",
+                    "natives": { "windows": "natives-windows", "linux": "natives-linux", "osx": "natives-osx" },
+                    "downloads": {
+                        "classifiers": {
+                            "natives-windows": { "path": "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-windows.jar" },
+                            "natives-linux": { "path": "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-linux.jar" },
+                            "natives-osx": { "path": "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-osx.jar" }
+                        }
+                    }
+                },
+                {
+                    "name": "com.example:ordinary-library:1.0",
+                    "downloads": { "artifact": { "path": "com/example/ordinary-library/1.0/ordinary-library-1.0.jar" } }
+                }
+            ]
+        });
+        let jars = native_jars_of(&json, &libraries);
+        assert_eq!(jars.len(), 2);
+        let platform = if cfg!(target_os = "windows") {
+            "natives-windows"
+        } else if cfg!(target_os = "macos") {
+            "natives-osx"
+        } else {
+            "natives-linux"
+        };
+        let paths: Vec<String> = jars
+            .iter()
+            .map(|native| native.jar.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let lwjgl_version = if cfg!(target_os = "macos") {
+            "2.9.2-nightly-20140822"
+        } else {
+            "2.9.4-nightly-20150209"
+        };
+        assert!(paths.iter().any(|path| path.ends_with(&format!(
+            "org/lwjgl/lwjgl/lwjgl-platform/{lwjgl_version}/lwjgl-platform-{lwjgl_version}-{platform}.jar"
+        ))), "{paths:?}");
+        assert!(
+            paths.iter().any(|path| path.ends_with(&format!(
+                "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-{platform}.jar"
+            ))),
+            "{paths:?}"
+        );
+        assert!(paths.iter().all(|path| !path.contains("ordinary-library")));
     }
 
     #[test]

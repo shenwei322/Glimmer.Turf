@@ -24,6 +24,7 @@ const LAUNCHWRAPPER_URL: &str =
     "https://libraries.minecraft.net/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar";
 const LAUNCHWRAPPER_FALLBACK: &str =
     "https://repo.spongepowered.org/maven/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar";
+const LAUNCHWRAPPER_OF_DIR: &str = "optifine/launchwrapper-of";
 const TWEAK_CLASS: &str = "optifine.OptiFineTweaker";
 const LAUNCH_CLASS: &str = "net.minecraft.launchwrapper.Launch";
 
@@ -166,15 +167,50 @@ pub(crate) async fn list(
 
 /// 构造独立 OptiFine 子版本 JSON。父版本为旧版 `minecraftArguments` 时沿用旧格式，
 /// 现代版本则在 `arguments.game` 追加 tweaker，mainClass 固定为 launchwrapper。
+/// 兼容旧调用方/单测的默认入口；实际安装走 [`build_version_json_with_wrapper`]。
+#[allow(dead_code)]
 pub(crate) fn build_version_json(
     version_id: &str,
     entry: &OptiFineEntry,
     base_manifest: &Value,
 ) -> Value {
+    build_version_json_with_wrapper(version_id, entry, base_manifest, None)
+}
+
+/// `launchwrapper_of` 非空时使用 OptiFine 安装包自带的 `launchwrapper-of-<ver>.jar`；
+/// 现代 OptiFine（1.13+）在 Java 9+ 上必须用它，通用 `launchwrapper:1.12` 会在
+/// `Launch.<init>` 把系统 AppClassLoader 强转 URLClassLoader 而失败。
+pub(crate) fn build_version_json_with_wrapper(
+    version_id: &str,
+    entry: &OptiFineEntry,
+    base_manifest: &Value,
+    launchwrapper_of: Option<&str>,
+) -> Value {
     let has_modern_game = base_manifest
         .pointer("/arguments/game")
         .and_then(Value::as_array)
         .is_some();
+    let wrapper_library = match launchwrapper_of {
+        Some(version) => json!({
+            "name": format!("optifine:launchwrapper-of:{version}"),
+            "downloads": {
+                "artifact": {
+                    "path": launchwrapper_of_path(version),
+                    "url": ""
+                }
+            }
+        }),
+        None => json!({
+            "name": "net.minecraft:launchwrapper:1.12",
+            "downloads": {
+                "artifact": {
+                    "path": LAUNCHWRAPPER_PATH,
+                    "url": LAUNCHWRAPPER_URL,
+                    "sha1": ""
+                }
+            }
+        }),
+    };
     let mut version = json!({
         "id": version_id,
         "inheritsFrom": entry.mc_version,
@@ -189,17 +225,9 @@ pub(crate) fn build_version_json(
                         "url": ""
                     }
                 }
-            },
-            {
-                "name": "net.minecraft:launchwrapper:1.12",
-                "downloads": {
-                    "artifact": {
-                        "path": LAUNCHWRAPPER_PATH,
-                        "url": LAUNCHWRAPPER_URL,
-                        "sha1": ""
-                    }
-                }
             }
+            ,
+            wrapper_library
         ]
     });
     if has_modern_game {
@@ -216,6 +244,60 @@ pub(crate) fn build_version_json(
         );
     }
     version
+}
+
+pub(crate) fn launchwrapper_of_path(version: &str) -> String {
+    format!("{LAUNCHWRAPPER_OF_DIR}/{version}/launchwrapper-of-{version}.jar")
+}
+
+fn valid_wrapper_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 32
+        && version.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        && version.chars().any(|ch| ch.is_ascii_digit())
+}
+
+/// 从 OptiFine Patcher 产物中取出内嵌的 `launchwrapper-of-<ver>.jar` 并写入共享库目录。
+/// 旧版（如 1.12.2）产物不含该文件，返回 `Ok(None)` 继续使用 launchwrapper 1.12。
+fn extract_launchwrapper_of(
+    patched: &Path,
+    libraries_dir: &Path,
+) -> Result<Option<String>, String> {
+    let file = fs::File::open(patched)
+        .map_err(|error| format!("读取 OptiFine 产物失败（{}）：{error}", patched.display()))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|error| format!("OptiFine 产物不是有效 ZIP：{error}"))?;
+    let version = match archive.by_name("launchwrapper-of.txt") {
+        Ok(mut entry) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)
+                .map_err(|error| format!("读取 launchwrapper-of 版本失败：{error}"))?;
+            text.trim().to_owned()
+        }
+        Err(_) => return Ok(None),
+    };
+    if !valid_wrapper_version(&version) {
+        return Err(format!("OptiFine 内嵌 launchwrapper 版本无效：{version}"));
+    }
+    let nested_name = format!("launchwrapper-of-{version}.jar");
+    let mut nested = archive
+        .by_name(&nested_name)
+        .map_err(|_| format!("OptiFine 产物声明了 {nested_name} 但缺少该文件"))?;
+    let mut bytes = Vec::with_capacity(nested.size() as usize);
+    std::io::Read::read_to_end(&mut nested, &mut bytes)
+        .map_err(|error| format!("读取内嵌 {nested_name} 失败：{error}"))?;
+    if bytes.len() < 4 || &bytes[..2] != b"PK" {
+        return Err(format!("内嵌 {nested_name} 不是有效 JAR"));
+    }
+    let target = libraries_dir.join(launchwrapper_of_path(&version));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("创建 launchwrapper-of 目录失败：{error}"))?;
+    }
+    let temp = target.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&temp, &bytes).map_err(|error| format!("写入 launchwrapper-of 失败：{error}"))?;
+    fs::rename(&temp, &target).map_err(|error| format!("保存 launchwrapper-of 失败：{error}"))?;
+    Ok(Some(version))
 }
 
 async fn download_to(
@@ -442,6 +524,8 @@ pub(crate) async fn install(
             let _ = fs::remove_file(&temp_output);
             return Err(error);
         }
+        let libraries_dir = game_dir.join("libraries");
+        let launchwrapper_of = extract_launchwrapper_of(&temp_output, &libraries_dir)?;
         if library.exists() {
             fs::remove_file(&library).map_err(|error| format!("替换 OptiFine 库失败：{error}"))?;
         }
@@ -449,7 +533,12 @@ pub(crate) async fn install(
             .map_err(|error| format!("写入 OptiFine 库失败：{error}"))?;
         fs::copy(&vanilla_jar, version_dir.join(format!("{version_id}.jar")))
             .map_err(|error| format!("复制 OptiFine 实例客户端 JAR 失败：{error}"))?;
-        let json = build_version_json(&version_id, &entry, &base_manifest);
+        let json = build_version_json_with_wrapper(
+            &version_id,
+            &entry,
+            &base_manifest,
+            launchwrapper_of.as_deref(),
+        );
         let json_path = version_dir.join(format!("{version_id}.json"));
         let text = serde_json::to_string_pretty(&json)
             .map_err(|error| format!("序列化 OptiFine 版本 JSON 失败：{error}"))?;
@@ -542,5 +631,95 @@ mod tests {
             entry.library_path()
         );
         assert_eq!(libs[1]["name"], "net.minecraft:launchwrapper:1.12");
+    }
+
+    #[test]
+    fn version_json_prefers_bundled_launchwrapper_of_when_present() {
+        let entry = entry("HD_U", "I6");
+        let modern = json!({"arguments": {"game": ["--username", "x"]}});
+        let built = build_version_json_with_wrapper(
+            "1.20.1-OptiFine_HD_U_I6",
+            &entry,
+            &modern,
+            Some("2.3"),
+        );
+        let libs = built["libraries"].as_array().unwrap();
+        assert_eq!(libs.len(), 2);
+        assert_eq!(libs[1]["name"], "optifine:launchwrapper-of:2.3");
+        assert_eq!(
+            libs[1]["downloads"]["artifact"]["path"],
+            "optifine/launchwrapper-of/2.3/launchwrapper-of-2.3.jar"
+        );
+        assert_eq!(built["mainClass"], LAUNCH_CLASS);
+        assert_eq!(
+            built["arguments"]["game"],
+            json!(["--tweakClass", TWEAK_CLASS])
+        );
+    }
+
+    #[test]
+    fn wrapper_version_validation_rejects_path_and_non_versions() {
+        assert!(valid_wrapper_version("2.3"));
+        assert!(valid_wrapper_version("2.3.1"));
+        assert!(!valid_wrapper_version(""));
+        assert!(!valid_wrapper_version("../2.3"));
+        assert!(!valid_wrapper_version("2.3/evil"));
+        assert!(!valid_wrapper_version("abc"));
+    }
+
+    #[test]
+    fn extraction_reads_only_embedded_wrapper_without_touching_existing_jars() {
+        use std::io::Write as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "flint-of-wrapper-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let patched = root.join("patched.jar");
+        {
+            let mut writer = zip::ZipWriter::new(fs::File::create(&patched).unwrap());
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            writer.start_file("launchwrapper-of.txt", options).unwrap();
+            writer.write_all(b"2.3\n").unwrap();
+            writer
+                .start_file("launchwrapper-of-2.3.jar", options)
+                .unwrap();
+            writer.write_all(b"PK\x03\x04nested").unwrap();
+            writer.start_file("unrelated.txt", options).unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.finish().unwrap();
+        }
+        let libraries = root.join("libraries");
+        let version = extract_launchwrapper_of(&patched, &libraries)
+            .expect("extract")
+            .expect("version");
+        assert_eq!(version, "2.3");
+        let target = libraries.join("optifine/launchwrapper-of/2.3/launchwrapper-of-2.3.jar");
+        assert_eq!(fs::read(&target).unwrap(), b"PK\x03\x04nested");
+
+        // 不含 launchwrapper-of 的旧版产物：返回 None，不报错、不写文件。
+        let legacy = root.join("legacy.jar");
+        {
+            let mut writer = zip::ZipWriter::new(fs::File::create(&legacy).unwrap());
+            let options: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            writer
+                .start_file("optifine/OptiFineTweaker.class", options)
+                .unwrap();
+            writer.write_all(b"fake").unwrap();
+            writer.finish().unwrap();
+        }
+        // 旧版产物：缺少 launchwrapper-of.txt 时直接返回 None。
+        let legacy_libs = root.join("legacy-libraries");
+        assert_eq!(
+            extract_launchwrapper_of(&legacy, &legacy_libs).unwrap(),
+            None
+        );
+        assert!(!legacy_libs.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

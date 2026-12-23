@@ -20,6 +20,11 @@ const APRIL_IDS = new Set([
   "25w14craftmine",
 ]);
 
+/// 愚人节版本只认已知 id；4 月 1 日发布的正式版不能按日期误判。
+export function isAprilFoolsVersionId(versionId: string): boolean {
+  return APRIL_IDS.has(versionId.trim().toLowerCase());
+}
+
 /// 实例 id 允许是自定义实例名，认不出的按正式版处理。
 export function groupOfVersionId(versionId: string): VersionGroup {
   const id = versionId.trim().toLowerCase();

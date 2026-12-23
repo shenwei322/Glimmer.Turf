@@ -1,93 +1,79 @@
 import { useMemo, useState } from "react";
-import { McVersionIcon } from "./McVersionIcon";
 import {
   Box,
-  CheckCircle,
+  CheckCircle2,
   ChevronDown,
-  Circle,
+  Coffee,
   Database,
-  LoaderCircle,
+  Download,
+  Gamepad2,
+  Image,
+  ListChecks,
   Package,
-  Palette,
   Pause,
   Play,
   Puzzle,
-  Sun,
-  X,
+  RotateCw,
+  Save,
+  Sparkles,
+  Square,
+  Trash2,
+  XCircle,
   type LucideIcon,
 } from "lucide-react";
 import {
-  formatSpeed,
-  type TaskPhase,
-  type TaskProgress,
-} from "../lib/download";
+  DOWNLOAD_GROUP_ORDER,
+  GROUP_LABELS,
+  cancelDownloadTask,
+  dominantStep,
+  formatTaskBytes,
+  pauseDownloadTask,
+  readCollapsedGroups,
+  removeDownloadTask,
+  resumeDownloadTask,
+  retryDownloadTask,
+  stepsForTask,
+  useDownloadTasks,
+  writeCollapsedGroups,
+  type DownloadGroupKey,
+  type DownloadTask,
+  type DownloadTaskStatus,
+} from "../lib/downloadTasks";
+import { DownloadSpeedGraph } from "./DownloadSpeedGraph";
+import { InstallStepsList } from "./InstallStepsList";
 
-/// 队列项没有名称以外的语义信息，类别、游戏版本与创建时间由发起下载的一方登记。
-export interface TaskMeta {
-  title: string;
-  category: string;
-  gameVersion: string;
-  createdAt: number;
-  iconUrl?: string;
-}
-
-const PHASE_LABEL: Record<TaskPhase, string> = {
-  prepare: "待补全",
-  resolve: "解析清单",
-  download: "下载中",
-  extract: "解压覆盖",
-  natives: "解压中",
-  install: "安装中",
-  done: "已完成",
-  error: "失败",
-  paused: "已暂停",
-  cancelled: "已取消",
+const GROUP_ICONS: Record<DownloadGroupKey, LucideIcon> = {
+  game: Gamepad2,
+  modpack: Package,
+  mod: Puzzle,
+  resourcepack: Image,
+  shader: Sparkles,
+  datapack: Database,
+  save: Save,
+  java: Coffee,
+  other: Box,
 };
 
-const ORDER: Record<TaskPhase, number> = {
-  prepare: 0,
-  resolve: 0,
-  download: 0,
-  extract: 0,
-  natives: 0,
-  install: 0,
-  paused: 1,
-  error: 2,
-  done: 3,
-  cancelled: 3,
-};
-
-const ACTIVE: TaskPhase[] = ["prepare", "resolve", "download", "extract", "natives", "install"];
-
-type FilterId = "all" | "active" | "paused" | "prepare" | "done" | "error";
+type FilterId = "all" | "downloading" | "paused" | "completed" | "failed";
 
 const FILTERS: { id: FilterId; label: string }[] = [
   { id: "all", label: "全部" },
-  { id: "active", label: "下载中" },
+  { id: "downloading", label: "下载中" },
   { id: "paused", label: "已暂停" },
-  { id: "prepare", label: "待补全" },
-  { id: "done", label: "已完成" },
-  { id: "error", label: "失败" },
+  { id: "completed", label: "已完成" },
+  { id: "failed", label: "失败" },
 ];
 
-const CATEGORY_ICON: Record<string, typeof Box> = {
-  原版游戏: Box,
-  加载器: Box,
-  模组: Puzzle,
-  整合包: Package,
-  资源包: Palette,
-  数据包: Database,
-  光影: Sun,
+const STATUS_FALLBACK_ICON: Partial<Record<DownloadTaskStatus, LucideIcon>> = {
+  completed: CheckCircle2,
+  failed: XCircle,
 };
 
-function matchFilter(task: TaskProgress, filter: FilterId) {
-  if (filter === "all") return true;
-  if (filter === "active") return ACTIVE.includes(task.phase);
-  if (filter === "prepare") return task.phase === "prepare";
-  return task.phase === filter;
+function matchesFilter(task: DownloadTask, filter: FilterId) {
+  return filter === "all" || task.status === filter;
 }
 
-function timeText(ms: number) {
+function formatDate(ms: number) {
   if (!ms) return "";
   const date = new Date(ms);
   const pad = (value: number) => String(value).padStart(2, "0");
@@ -96,347 +82,343 @@ function timeText(ms: number) {
   )}:${pad(date.getMinutes())}`;
 }
 
-function fallbackMeta(task: TaskProgress): TaskMeta {
-  // 后端只给版本号与实例名，拿旧队列时按版本号形态粗略归类。
-  const looksLikeVersion = /^\d+\.\d+(\.\d+)?/.test(task.versionId);
-  return {
-    title: task.instanceId || task.versionId,
-    category: looksLikeVersion ? "原版游戏" : "其他",
-    gameVersion: looksLikeVersion ? task.versionId : "",
-    createdAt: 0,
-    iconUrl: "",
-  };
+function safeIconSrc(icon?: string): string | null {
+  if (!icon) return null;
+  const trimmed = icon.trim();
+  const dataImage = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=\s]+$/i;
+  if (dataImage.test(trimmed)) return trimmed;
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
 }
 
-interface DownloadTasksProps {
-  tasks: TaskProgress[];
-  metaOf: (task: TaskProgress) => TaskMeta | undefined;
-  onPause: (taskId: string) => void;
-  onResume: (taskId: string) => void;
-  onCancel: (taskId: string) => void;
-  onClear: () => void;
-}
-
-const MODPACK_STEPS = [
-  "下载整合包文件",
-  "释放覆盖文件",
-  "获取版本清单",
-  "下载加载器安装器",
-  "下载游戏资源文件",
-  "下载加载器资源文件",
-  "安装加载器",
-  "校验与收尾",
-];
-
-const STEP_LABELS: Record<string, string[]> = {
-  整合包: MODPACK_STEPS,
-  原版游戏: ["获取版本清单", "下载游戏资源文件", "解压原生库", "校验与收尾"],
-  加载器: ["获取版本与加载器清单", "下载游戏与加载器依赖", "安装加载器与前置", "校验与收尾"],
-  其他: ["获取版本清单", "下载文件", "校验与收尾"],
-};
-
-interface TaskCardProps {
-  task: TaskProgress;
-  meta: TaskMeta;
-  Icon: LucideIcon;
-  onPause: (taskId: string) => void;
-  onResume: (taskId: string) => void;
-  onCancel: (taskId: string) => void;
-}
-
-function TaskCard({ task, meta, Icon, onPause, onResume, onCancel }: TaskCardProps) {
-  const [iconFailed, setIconFailed] = useState(false);
-  // 已完成的任务默认收成一行：步骤、速度曲线、文件数在收尾后只是噪音。
-  const [open, setOpen] = useState(false);
-  const done = task.phase === "done";
-  const percent =
-    task.phase === "done"
-      ? 100
-      : task.totalBytes > 0
-        ? Math.min(100, (task.doneBytes / task.totalBytes) * 100)
-        : 0;
-  const indeterminate =
-    (task.phase === "prepare" || task.phase === "install") && task.totalBytes === 0;
-  const steps = STEP_LABELS[meta.category] ?? STEP_LABELS.其他;
-  const activeStep =
-    task.phase === "done"
-      ? steps.length
-      : Math.min(steps.length - 1, Math.floor((percent / 100) * steps.length));
-  const stepPercent = Math.round(((percent * steps.length) / 100 - activeStep) * 100);
-  const [speedLog, setSpeedLog] = useState<{
-    speed: number;
-    phase: TaskPhase;
-    history: number[];
-  }>(() => ({
-    speed: task.speed,
-    phase: task.phase,
-    history: ACTIVE.includes(task.phase) && task.speed > 0 ? [task.speed] : [],
-  }));
-
-  if (task.speed !== speedLog.speed || task.phase !== speedLog.phase) {
-    const history =
-      ACTIVE.includes(task.phase) && task.speed > 0
-        ? [...speedLog.history.slice(-11), task.speed]
-        : speedLog.history;
-    setSpeedLog({ speed: task.speed, phase: task.phase, history });
+function stageText(task: DownloadTask, steps: ReturnType<typeof stepsForTask>): string {
+  if (task.status === "completed") return "任务已完成";
+  if (task.status === "failed") return "任务失败";
+  if (task.status === "paused") return `已暂停（${task.progress}%）`;
+  if (task.status === "queued") return "正在加入下载队列…";
+  const activeStep = dominantStep(steps);
+  if (activeStep) {
+    const percent = (activeStep.percent ?? 0) > 0 ? `（${Math.round(activeStep.percent ?? 0)}%）` : "";
+    return `${activeStep.label}${percent}`;
   }
-  const speedHistory = speedLog.history;
+  if (task.progress > 0 || task.doneBytes > 0 || task.totalBytes > 0) {
+    return `${task.message || "正在下载"}（${task.progress}%）`;
+  }
+  return task.message || "正在连接下载源…";
+}
 
-  const spark = useMemo(() => {
-    const values = speedHistory.length > 1 ? speedHistory : [task.speed || 0, task.speed || 0];
-    const max = Math.max(...values, 1);
-    return values
-      .map((value, index) => {
-        const x = (index / Math.max(values.length - 1, 1)) * 100;
-        const y = 30 - (value / max) * 26;
-        return `${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-  }, [speedHistory, task.speed]);
+function TaskIcon({ task, failedIcon, onFail }: {
+  task: DownloadTask;
+  failedIcon: string | null;
+  onFail: (icon: string) => void;
+}) {
+  const safe = safeIconSrc(task.icon);
+  const showImage = safe !== null && failedIcon !== safe;
+  if (showImage) {
+    return (
+      <span className="dl-task-icon has-image">
+        <img key={safe} src={safe} alt="" onError={() => onFail(safe)} />
+      </span>
+    );
+  }
+  const Icon = GROUP_ICONS[task.group] ?? Box;
+  return (
+    <span className={`dl-task-icon status-${task.status}`}>
+      <Icon size={20} strokeWidth={1.7} />
+    </span>
+  );
+}
+
+function TaskCard({ task }: { task: DownloadTask }) {
+  const [failedIcon, setFailedIcon] = useState<string | null>(null);
+  const steps = task.status === "queued" ? undefined : stepsForTask(task);
+  const stepsLive = task.status === "downloading" || task.status === "paused";
+  const stepsDoneCount = steps?.filter((step) => step.status === "done").length ?? 0;
+  const showSpeedGraph = task.status === "downloading" || task.status === "paused";
+  const done = task.status === "completed";
+  const active = task.status === "downloading" || task.status === "paused" || task.status === "queued";
+  const percent = task.status === "completed" ? 100 : task.progress;
+  const fallbackStatusIcon = STATUS_FALLBACK_ICON[task.status];
+  const StatusIcon = fallbackStatusIcon;
 
   return (
-    <article className={`task-card phase-${task.phase}${done && !open ? " is-collapsed" : ""}`}>
-      <div className="task-card-head">
-        <span className={`task-icon ${task.phase}${meta.iconUrl ? " has-image" : ""}`}>
-          {meta.iconUrl && !iconFailed ? (
-            <img
-              src={meta.iconUrl}
-              alt=""
-              className="task-icon-img"
-              onError={() => setIconFailed(true)}
-            />
-          ) : meta.category === "原版游戏" && meta.gameVersion ? (
-            <McVersionIcon size={28} version={meta.gameVersion} />
-          ) : (
-            <Icon size={18} strokeWidth={1.7} />
-          )}
-        </span>
-
-        <div className="task-card-main">
-          <div className="task-card-title">
-            <strong title={meta.title}>{meta.title}</strong>
-            <span className={`task-badge ${task.phase}`}>{PHASE_LABEL[task.phase]}</span>
-          </div>
-          <div className="task-card-sub">
-            {meta.gameVersion && <span>Minecraft {meta.gameVersion}</span>}
-            {meta.createdAt > 0 && <span>创建于 {timeText(meta.createdAt)}</span>}
+    <article className={`dl-task-card status-${task.status}`}>
+      <div className="dl-task-head">
+        <div className="dl-task-identity">
+          <TaskIcon task={task} failedIcon={failedIcon} onFail={setFailedIcon} />
+          <div className="dl-task-main">
+            <div className="dl-task-title">
+              <strong title={task.name}>{task.name}</strong>
+              <span className={`dl-task-badge status-${task.status}`}>
+                {task.status === "queued" && "排队中"}
+                {task.status === "downloading" && "下载中"}
+                {task.status === "paused" && "已暂停"}
+                {task.status === "completed" && "已完成"}
+                {task.status === "failed" && "失败"}
+                {task.status === "cancelled" && "已取消"}
+              </span>
+            </div>
+            <div className="dl-task-meta">
+              {task.gameVersion && (
+                <span>
+                  {task.kind === "java" ? "Java" : "Minecraft"} {task.gameVersion}
+                </span>
+              )}
+              {task.loader && (
+                <span>
+                  {task.loader}
+                  {task.loaderVersion ? ` ${task.loaderVersion}` : ""}
+                </span>
+              )}
+              {task.addons && task.addons.length > 0 && <span>附加项 {task.addons.length}</span>}
+              {task.createdAt > 0 && <span>创建 {formatDate(task.createdAt)}</span>}
+              {task.completedAt ? <span>完成 {formatDate(task.completedAt)}</span> : null}
+            </div>
           </div>
         </div>
 
-        <div className="task-card-actions">
-          {ACTIVE.includes(task.phase) && (
+        <div className="dl-task-actions">
+          {task.status === "downloading" && (
             <button
               type="button"
-              className="task-btn"
-              aria-label="暂停"
-              title="暂停"
-              onClick={() => onPause(task.taskId)}
+              className="dl-task-action"
+              aria-label="暂停下载"
+              title="暂停下载"
+              onClick={() => void pauseDownloadTask(task.id)}
             >
               <Pause size={14} />
             </button>
           )}
-          {task.phase === "paused" && (
+          {task.status === "paused" && (
             <button
               type="button"
-              className="task-btn"
-              aria-label="继续"
-              title="继续"
-              onClick={() => onResume(task.taskId)}
+              className="dl-task-action"
+              aria-label="继续下载"
+              title="继续下载"
+              onClick={() => void resumeDownloadTask(task.id)}
             >
               <Play size={14} />
             </button>
           )}
-          {task.phase !== "done" && task.phase !== "cancelled" && (
+          {(task.status === "downloading" || task.status === "paused" || task.status === "queued") && (
             <button
               type="button"
-              className="task-btn"
-              aria-label="取消"
-              title="取消"
-              onClick={() => onCancel(task.taskId)}
+              className="dl-task-action danger"
+              aria-label="取消下载"
+              title="取消下载"
+              onClick={() => void cancelDownloadTask(task.id)}
             >
-              <X size={14} />
+              <Square size={13} />
             </button>
           )}
-          {done && (
+          {task.status === "failed" && task.retry && (
             <button
               type="button"
-              className="task-btn"
-              aria-expanded={open}
-              aria-label={open ? "收起步骤" : "展开步骤"}
-              title={open ? "收起步骤" : "展开步骤"}
-              onClick={() => setOpen((value) => !value)}
+              className="dl-task-action"
+              aria-label="重试下载"
+              title="重试下载"
+              onClick={() => void retryDownloadTask(task.id).catch(() => undefined)}
             >
-              <ChevronDown
-                size={14}
-                style={{
-                  transform: open ? "rotate(180deg)" : "none",
-                  transition: "transform 0.18s ease",
-                }}
-              />
+              <RotateCw size={14} />
+            </button>
+          )}
+          {(task.status === "completed" || task.status === "failed" || task.status === "cancelled") && (
+            <button
+              type="button"
+              className="dl-task-action danger"
+              aria-label="移除任务"
+              title="移除任务"
+              onClick={() => removeDownloadTask(task.id)}
+            >
+              <Trash2 size={14} />
             </button>
           )}
         </div>
       </div>
 
-      <div className={`task-track${indeterminate ? " indeterminate" : ""}`}>
-        <span
-          className="task-fill"
-          style={indeterminate ? undefined : { width: `${percent}%` }}
-        />
+      <div className="dl-task-progress">
+        <div className="dl-task-track">
+          <div
+            className={`dl-task-fill${active && task.status !== "paused" && percent === 0 ? " indeterminate" : ""}`}
+            style={active && task.status !== "paused" && percent === 0 ? undefined : { transform: `scaleX(${percent / 100})` }}
+          />
+        </div>
       </div>
 
-      <div className="task-card-detail">
-        <div className="task-steps">
-          {steps.map((label, index) => (
-            <div
-              className={`task-step${index < activeStep ? " done" : index === activeStep ? " active" : ""}`}
-              key={label}
-            >
-              <span className="task-step-dot">
-                {index < activeStep ? (
-                  <CheckCircle size={13} />
-                ) : index === activeStep && task.phase !== "done" ? (
-                  <LoaderCircle size={13} className="spin" />
-                ) : (
-                  <Circle size={13} />
-                )}
-              </span>
-              <span>{label}</span>
+      {(steps || showSpeedGraph) && (
+        <div className={`dl-task-body${!steps && showSpeedGraph ? " only-speed" : ""}`}>
+          {steps && stepsLive && <InstallStepsList steps={steps} />}
+          {steps && done && (
+            <div className="dl-task-result is-done">
+              <CheckCircle2 size={13} />
+              <span>已完成</span>
             </div>
-          ))}
+          )}
+          {steps && task.status === "failed" && (
+            <div className="dl-task-result is-failed">
+              <ListChecks size={13} />
+              <span>
+                已完成 {stepsDoneCount} / {steps.length} 步
+              </span>
+            </div>
+          )}
+          {showSpeedGraph && (
+            <DownloadSpeedGraph
+              speed={task.speed}
+              paused={task.status === "paused"}
+              className={task.status === "paused" ? "is-paused" : ""}
+            />
+          )}
         </div>
+      )}
 
-        <div className="task-side">
-          <svg className="task-spark" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden>
-            <path d={`M0,30 ${spark} L100,30 Z`} className="task-spark-area" stroke="none" />
-            <polyline points={spark} fill="none" stroke="currentColor" strokeWidth="1.6" />
-          </svg>
-          <span className="task-speed-value">
-            {task.speed > 0 ? formatSpeed(task.speed) : "—"}
-          </span>
-          <span className="task-step-percent">
-            {task.phase === "done" ? "100%" : `${Math.max(stepPercent, 0)}%`}
-          </span>
-        </div>
+      <div className="dl-task-foot">
+        <span className="dl-task-stage" title={task.error || stageText(task, steps)}>
+          {StatusIcon && (task.status === "failed" || task.status === "completed") && (
+            <StatusIcon size={12} aria-hidden="true" />
+          )}
+          {stageText(task, steps)}
+        </span>
+        <span className="dl-task-metrics">
+          {task.totalFiles > 0 && task.status === "downloading" && (
+            <span>
+              {task.doneFiles} / {task.totalFiles} 个文件
+            </span>
+          )}
+          {task.totalBytes > 0 && (
+            <span>
+              {formatTaskBytes(task.doneBytes) || "0 B"} / {formatTaskBytes(task.totalBytes)}
+            </span>
+          )}
+          {task.status === "downloading" && percent > 0 && <span>{percent}%</span>}
+          {task.status === "completed" && <span>100%</span>}
+        </span>
       </div>
 
-      <div className="task-card-footer">
-        <span>
-          {task.error
-            ? task.error
-            : task.message || `${steps[activeStep] || PHASE_LABEL[task.phase]} (${Math.round(percent)}%)`}
-        </span>
-        <span>
-          {task.totalFiles > 0 ? `${task.doneFiles}/${task.totalFiles} 文件 ` : ""}
-          {Math.round(percent)}%
-        </span>
-      </div>
+      {task.status === "failed" && task.error && <div className="dl-task-error">{task.error}</div>}
     </article>
   );
 }
 
-export function DownloadTasks({
-  tasks,
-  metaOf,
-  onPause,
-  onResume,
-  onCancel,
-  onClear,
-}: DownloadTasksProps) {
+function TaskGroupSection({ groupKey, items, collapsed, onToggle }: {
+  groupKey: DownloadGroupKey;
+  items: DownloadTask[];
+  collapsed: boolean;
+  onToggle: (key: DownloadGroupKey) => void;
+}) {
+  const Icon = GROUP_ICONS[groupKey] ?? Box;
+  const contentId = `download-group-${groupKey}`;
+  const inProgress = items.filter(
+    (task) => task.status === "downloading" || task.status === "paused" || task.status === "queued"
+  ).length;
+  return (
+    <section className="dl-task-group">
+      <button
+        type="button"
+        className={`dl-task-group-head${collapsed ? " is-collapsed" : ""}`}
+        aria-expanded={!collapsed}
+        aria-controls={contentId}
+        onClick={() => onToggle(groupKey)}
+      >
+        <ChevronDown size={15} className="dl-task-group-caret" />
+        <Icon size={15} />
+        <span className="dl-task-group-name">{GROUP_LABELS[groupKey]}</span>
+        <span className="dl-task-group-count">{items.length}</span>
+        {inProgress > 0 && <span className="dl-task-group-active">{inProgress} 个进行中</span>}
+      </button>
+      {/* hidden 而非条件渲染：保留卡片上的速度图历史与组件身份。 */}
+      <div id={contentId} hidden={collapsed} className="dl-task-group-body">
+        {items.map((task) => (
+          <TaskCard key={task.id} task={task} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+export interface DownloadTasksProps {
+  onBrowse?: () => void;
+}
+
+export function DownloadTasks({ onBrowse }: DownloadTasksProps) {
+  const tasks = useDownloadTasks();
   const [filter, setFilter] = useState<FilterId>("all");
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [collapsed, setCollapsed] = useState<DownloadGroupKey[]>(() => readCollapsedGroups());
 
-  const infoOf = (task: TaskProgress) => metaOf(task) ?? fallbackMeta(task);
+  const filtered = useMemo(
+    () => tasks.filter((task) => matchesFilter(task, filter)),
+    [tasks, filter]
+  );
+  const groups = useMemo(() => {
+    const buckets = new Map<DownloadGroupKey, DownloadTask[]>();
+    for (const task of filtered) {
+      const bucket = buckets.get(task.group);
+      if (bucket) bucket.push(task);
+      else buckets.set(task.group, [task]);
+    }
+    return DOWNLOAD_GROUP_ORDER.filter((key) => buckets.has(key)).map((key) => ({
+      key,
+      items: buckets.get(key)!,
+    }));
+  }, [filtered]);
 
-  const visible = tasks.filter((task) => matchFilter(task, filter));
-  const sorted = [...visible].sort((left, right) => ORDER[left.phase] - ORDER[right.phase]);
-
-  const groups: { category: string; items: TaskProgress[] }[] = [];
-  for (const task of sorted) {
-    const category = infoOf(task).category;
-    const group = groups.find((entry) => entry.category === category);
-    if (group) group.items.push(task);
-    else groups.push({ category, items: [task] });
-  }
-
-  const runningOf = (items: TaskProgress[]) =>
-    items.filter((task) => ACTIVE.includes(task.phase)).length;
-
-  const toggleGroup = (category: string) => {
+  const toggleGroup = (key: DownloadGroupKey) => {
     setCollapsed((previous) => {
-      const next = new Set(previous);
-      if (next.has(category)) next.delete(category);
-      else next.add(category);
+      const next = previous.includes(key) ? previous.filter((entry) => entry !== key) : [...previous, key];
+      writeCollapsedGroups(next);
       return next;
     });
   };
 
-  return (
-    <section className="tasks-view">
-      <header className="tasks-head">
-        <p className="tasks-hint">共 {tasks.length} 个任务</p>
-        <button type="button" className="btn outline" onClick={onClear}>
-          清除已完成/失败
-        </button>
-      </header>
+  const count = filter === "all" ? tasks.length : filtered.length;
 
-      <div className="tasks-filters">
-        {FILTERS.map((entry) => {
-          const count = tasks.filter((task) => matchFilter(task, entry.id)).length;
-          return (
+  return (
+    <section className="dl-tasks-view">
+      <div className="dl-tasks-toolbar">
+        <div className="dl-tasks-filters" role="tablist" aria-label="下载任务筛选">
+          {FILTERS.map((entry) => (
             <button
               key={entry.id}
               type="button"
-              className={`tasks-filter${filter === entry.id ? " on" : ""}`}
+              role="tab"
+              aria-selected={filter === entry.id}
+              className={`dl-tasks-filter${filter === entry.id ? " on" : ""}`}
               onClick={() => setFilter(entry.id)}
             >
               {entry.label}
-              <em>{count}</em>
             </button>
-          );
-        })}
+          ))}
+        </div>
+        <span className="dl-tasks-count">{count} 个任务</span>
       </div>
 
-      {visible.length === 0 ? (
-        <div className="tasks-empty">这个分类下没有任务</div>
+      {filtered.length === 0 ? (
+        <div className="dl-tasks-empty">
+          <Download size={36} className="dl-tasks-empty-icon" />
+          <p className="dl-tasks-empty-title">{tasks.length === 0 ? "还没有下载任务" : "这个筛选下没有任务"}</p>
+          <p className="dl-tasks-empty-hint">
+            {tasks.length === 0
+              ? "下载游戏版本或社区资源后，进度、暂停续传与失败重试会出现在这里。"
+              : "切换到全部或其他状态查看已有任务。"}
+          </p>
+          {tasks.length === 0 && onBrowse && (
+            <button type="button" className="btn outline dl-tasks-empty-action" onClick={onBrowse}>
+              <Download size={14} />
+              前往下载版本
+            </button>
+          )}
+        </div>
       ) : (
-        groups.map((group) => {
-          const Icon = CATEGORY_ICON[group.category] ?? Box;
-          const running = runningOf(group.items);
-          const open = !collapsed.has(group.category);
-          return (
-            <section className="tasks-group" key={group.category}>
-              <button
-                type="button"
-                className={`tasks-group-head${open ? "" : " collapsed"}`}
-                onClick={() => toggleGroup(group.category)}
-                aria-expanded={open}
-              >
-                <ChevronDown size={14} className="tasks-group-caret" />
-                <Icon size={14} strokeWidth={1.8} />
-                <span className="tasks-group-name">{group.category}</span>
-                <span className="tasks-group-count">{group.items.length}</span>
-                {running > 0 && <span className="tasks-group-running">{running} 个进行中</span>}
-              </button>
-
-              {open && (
-                <div className="tasks-list">
-                  {group.items.map((task) => (
-                    <TaskCard
-                      key={task.taskId}
-                      task={task}
-                      meta={infoOf(task)}
-                      Icon={Icon}
-                      onPause={onPause}
-                      onResume={onResume}
-                      onCancel={onCancel}
-                    />
-                  ))}
-                </div>
-              )}
-            </section>
-          );
-        })
+        <div className="dl-task-groups">
+          {groups.map((group) => (
+            <TaskGroupSection
+              key={group.key}
+              groupKey={group.key}
+              items={group.items}
+              collapsed={collapsed.includes(group.key)}
+              onToggle={toggleGroup}
+            />
+          ))}
+        </div>
       )}
     </section>
   );

@@ -4,7 +4,6 @@ import {
   ArrowUp,
   BookOpen,
   Box,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -19,16 +18,15 @@ import {
   Palette,
   Puzzle,
   RefreshCw,
-  RotateCw,
   SlidersHorizontal,
   Sun,
+  Trash2,
 } from "lucide-react";
 import { BackLink } from "../components/BackLink";
-import { useConfirm } from "../lib/confirm";
-import { DownloadTasks, type TaskMeta } from "../components/DownloadTasks";
+import { DownloadTasks } from "../components/DownloadTasks";
+import { GameDownloadFlow } from "../components/GameDownloadFlow";
 import { EmptyState } from "../components/EmptyState";
 import { ErrorState } from "../components/ErrorState";
-import { McVersionIcon } from "../components/McVersionIcon";
 import { SearchField } from "../components/SearchField";
 import { Modal } from "../components/Modal";
 import {
@@ -40,7 +38,15 @@ import { Select } from "../components/Select";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { DownloadKind } from "../data";
 import { categoryZh, projectZh } from "../lib/resource-zh";
-import type { VersionGroup } from "../lib/version-block";
+import { isAprilFoolsVersionId, type VersionGroup } from "../lib/version-block";
+import {
+  clearFinishedTasks,
+  ensureDownloadCenterStarted,
+  failDownloadTask,
+  registerDownloadTask,
+  useDownloadTasks,
+  type DownloadGroupKey,
+} from "../lib/downloadTasks";
 import {
   downloadApi,
   formatBytes,
@@ -59,7 +65,6 @@ import {
   watchProgress,
   type InstalledVersion,
   type LauncherSettings,
-  type LoaderVersion,
   type ManifestView,
   type ProjectDetail,
   type ProjectFile,
@@ -68,7 +73,6 @@ import {
   type ProjectZh,
   type SearchFilters,
   type SearchSort,
-  type TaskProgress,
   type VersionEntry,
 } from "../lib/download";
 
@@ -101,13 +105,13 @@ const NAV: {
 ];
 
 /// 任务队列只带版本号与实例名，类别与游戏版本在发起下载时登记。
-const KIND_CATEGORY: Record<DownloadKind, string> = {
-  game: "原版游戏",
-  mod: "模组",
-  modpack: "整合包",
-  datapack: "数据包",
-  resourcepack: "资源包",
-  shader: "光影",
+const KIND_GROUP: Record<DownloadKind, DownloadGroupKey> = {
+  game: "game",
+  mod: "mod",
+  modpack: "modpack",
+  datapack: "datapack",
+  resourcepack: "resourcepack",
+  shader: "shader",
 };
 
 const KIND_EMPTY: Record<DownloadKind, string> = {
@@ -127,16 +131,6 @@ const KIND_DIR: Record<DownloadKind, string> = {
   modpack: "modpacks",
   datapack: "datapacks",
 };
-
-type VersionFilter = VersionGroup | "all";
-
-const VERSION_FILTERS: { value: VersionFilter; label: string }[] = [
-  { value: "release", label: "正式版" },
-  { value: "snapshot", label: "预览版" },
-  { value: "ancient", label: "远古版" },
-  { value: "april", label: "愚人节版" },
-  { value: "all", label: "全部版本" },
-];
 
 /// 与 Modrinth 的 `categories` facet 取值一致。
 const CATEGORIES: Record<string, { value: string; label: string }[]> = {
@@ -227,43 +221,19 @@ const SIDE_FILTERS: { value: string; label: string }[] = [
 
 const PAGE_SIZE = 20;
 
-const LOADERS: { id: string; label: string; note: string; available: boolean }[] = [
-  { id: "fabric", label: "Fabric", note: "选择加载器版本后安装", available: true },
-  { id: "quilt", label: "Quilt", note: "选择加载器版本后安装", available: true },
-  { id: "forge", label: "Forge", note: "选择加载器版本后安装", available: true },
-  { id: "neoforge", label: "NeoForge", note: "选择加载器版本后安装", available: true },
-  { id: "legacyfabric", label: "LegacyFabric", note: "旧版本 Fabric 分支", available: true },
-  { id: "babric", label: "Babric", note: "Beta 版 Fabric 分支", available: true },
-  { id: "optifine", label: "OptiFine", note: "独立光影/优化补丁，需要 Java", available: true },
-  { id: "liteloader", label: "LiteLoader", note: "旧版轻量模组加载器（1.7.10–1.12.2）", available: true },
-];
-
 function groupOf(version: VersionEntry): VersionGroup {
-  if (version.releaseTime.slice(5, 10) === "04-01") return "april";
-  if (version.kind === "快照") return "snapshot";
+  if (isAprilFoolsVersionId(version.id)) return "april";
+  if (version.kind === "快照") {
+    return version.releaseTime.slice(5, 10) === "04-01" ? "april" : "snapshot";
+  }
   if (version.kind.startsWith("旧版")) return "ancient";
   return Number(version.releaseTime.slice(0, 4)) < 2011 ? "ancient" : "release";
-}
-
-function dateOf(releaseTime: string) {
-  return releaseTime.slice(0, 10);
 }
 
 function errorText(error: unknown) {
   if (typeof error === "string") return error;
   if (error instanceof Error) return error.message;
   return "操作失败";
-}
-
-/// 下载进度优先按字节算；prepare 阶段还没有字节总量时退回文件数。
-function taskPercent(task: TaskProgress) {
-  if (task.totalBytes > 0) {
-    return Math.min(100, Math.round((task.doneBytes / task.totalBytes) * 100));
-  }
-  if (task.totalFiles > 0) {
-    return Math.min(100, Math.round((task.doneFiles / task.totalFiles) * 100));
-  }
-  return 0;
 }
 
 function plainText(markdown: string) {
@@ -354,25 +324,6 @@ function SkeletonFrame({ label, className, children }: SkeletonFrameProps) {
   );
 }
 
-function VersionListSkeleton() {
-  return (
-    <SkeletonFrame className="dl-skel-list" label="正在获取版本清单">
-      <div className="dl-version-list" aria-hidden="true">
-        {Array.from({ length: SKELETON_ROWS }, (_, index) => (
-          <div className="dl-skel-tile" key={index}>
-            <span className="dl-skel dl-skel-icon" />
-            <div className="dl-skel-lines">
-              <span className="dl-skel dl-skel-title" />
-              <span className="dl-skel dl-skel-sub" />
-            </div>
-            <span className="dl-skel dl-skel-pill" />
-          </div>
-        ))}
-      </div>
-    </SkeletonFrame>
-  );
-}
-
 function ProjectListSkeleton() {
   return (
     <SkeletonFrame className="dl-skel-list" label="正在搜索资源">
@@ -406,14 +357,6 @@ function ProjectDetailSkeleton() {
   );
 }
 
-function SelectSkeleton({ label }: { label: string }) {
-  return (
-    <SkeletonFrame className="dl-skel-inline" label={label}>
-      <span className="dl-skel dl-skel-select" aria-hidden="true" />
-    </SkeletonFrame>
-  );
-}
-
 interface DownloadPageProps {
   onToast: (message: string) => void;
   onBack: () => void;
@@ -440,37 +383,12 @@ function readFavorites(): Set<string> {
 export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   const [kind, setKind] = useState<DownloadKind>("game");
   /// 左侧导航的「下载任务」与浏览分类共用一栏，用独立开关区分。
-  const [tasksView, setTasksView] = useState(false);
-  const taskMeta = useRef(new Map<string, TaskMeta>());
-  const { confirm, dialog: confirmDialog } = useConfirm();
-  const [gameFilter, setGameFilter] = useState<VersionFilter>("release");
-  const [gamePage, setGamePage] = useState(0);
-  const [gameLimit, setGameLimit] = useState(PAGE_SIZE);
-  const gameSentinelRef = useRef<HTMLDivElement>(null);
-  const gameInfiniteBusy = useRef(false);
-  const shownRows = useRef(0);
+  const [tasksView, setTasksView] = useState(true);
   const [query, setQuery] = useState("");
-  const [detail, setDetail] = useState<VersionEntry | null>(null);
-  const [draftId, setDraftId] = useState("");
-  const [instanceName, setInstanceName] = useState("");
-  const [loaderKind, setLoaderKind] = useState("vanilla");
-  const [loaderVersions, setLoaderVersions] = useState<LoaderVersion[]>([]);
-  const [loaderVersion, setLoaderVersion] = useState("");
-  const [loaderLoading, setLoaderLoading] = useState(false);
-  const [loaderBusy, setLoaderBusy] = useState(false);
-  // 安装成功后的短暂确认态，避免弹窗瞬间消失让用户以为没生效。
-  const [installDone, setInstallDone] = useState("");
-
-  // 原版没有加载器条目，用 null 表示，安装时走 startInstall 而不是 installLoader。
-  const loaderPick =
-    loaderKind === "vanilla"
-      ? null
-      : { id: loaderKind, label: LOADERS.find((item) => item.id === loaderKind)?.label ?? loaderKind };
-
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [installed, setInstalled] = useState<InstalledVersion[]>([]);
-  const [tasks, setTasks] = useState<TaskProgress[]>([]);
+  const tasks = useDownloadTasks();
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
 
@@ -595,9 +513,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   const tasksNavRef = useRef<HTMLButtonElement>(null);
   const lastPointer = useRef({ x: 0, y: 0 });
   const rootRef = useRef<HTMLDivElement>(null);
-  const loaderSeq = useRef(0);
-  /// 用户手动改过实例名后，切换加载器不再覆盖名称。
-  const nameEdited = useRef(false);
   const detailRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -608,8 +523,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   const infiniteBusy = useRef(false);
   const desktop = isDesktop();
 
-  const keyword = query.trim().toLowerCase();
-  const installedIds = new Set(installed.map((entry) => entry.id));
   const listMode: "paged" | "infinite" = settings?.listMode === "infinite" ? "infinite" : "paged";
 
   const zhOf = useCallback(
@@ -721,13 +634,13 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   useEffect(() => {
     if (!isDesktop()) return;
     let alive = true;
+    ensureDownloadCenterStarted();
 
-    Promise.all([downloadApi.getSettings(), downloadApi.listInstalled(), downloadApi.listTasks()])
-      .then(([loadedSettings, loadedInstalled, loadedTasks]) => {
+    Promise.all([downloadApi.getSettings(), downloadApi.listInstalled()])
+      .then(([loadedSettings, loadedInstalled]) => {
         if (!alive) return;
         setSettings(loadedSettings);
         setInstalled(loadedInstalled);
-        setTasks(loadedTasks);
       })
       .catch((error) => {
         if (alive) setLoadError(errorText(error));
@@ -746,10 +659,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     let alive = true;
 
     watchProgress((payload) => {
-      if (payload.phase === "cancelled") {
-        setTasks((prev) => prev.filter((task) => task.taskId !== payload.taskId));
-        return;
-      }
       if (payload.phase === "done") {
         refreshInstalled();
         onToast(`${payload.instanceId || payload.versionId} 下载完成，可在实例管理中启动`);
@@ -758,13 +667,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         // 后台失败必须让用户看到，否则弹窗一关就完全没反馈。
         onToast(`下载失败：${payload.error || payload.message || "未知错误"}`);
       }
-      setTasks((prev) => {
-        const index = prev.findIndex((task) => task.taskId === payload.taskId);
-        if (index === -1) return [...prev, payload];
-        const next = [...prev];
-        next[index] = payload;
-        return next;
-      });
     })
       .then((unlisten) => {
         if (alive) dispose = unlisten;
@@ -1020,26 +922,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     const root = rootRef.current;
     if (!root) return;
 
-    const rows = Array.from(root.querySelectorAll<HTMLElement>(".dl-ver-tile"));
-    const fresh = rows.slice(shownRows.current);
-    shownRows.current = rows.length;
-    if (fresh.length === 0) return;
-
-    const tween = gsap.fromTo(
-      fresh,
-      { y: 6, opacity: 0 },
-      { y: 0, opacity: 1, duration: 0.24, stagger: 0.02, ease: "power2.out" }
-    );
-
-    return () => {
-      tween.kill();
-    };
-  }, [gameFilter, gamePage, gameLimit, query]);
-
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-
     const ctx = gsap.context(() => {
       gsap.fromTo(
         ".dl-nav",
@@ -1051,43 +933,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     return () => ctx.revert();
   }, []);
 
-  const versions: VersionEntry[] = manifest?.versions ?? [];
-  const searched = versions.filter(
-    (version) => !keyword || version.id.toLowerCase().includes(keyword)
-  );
-  const filteredVersions = searched.filter(
-    (version) => gameFilter === "all" || groupOf(version) === gameFilter
-  );
-  const gameTotal = filteredVersions.length;
-  const shownVersions =
-    listMode === "infinite"
-      ? filteredVersions.slice(0, gameLimit)
-      : filteredVersions.slice(gamePage * PAGE_SIZE, (gamePage + 1) * PAGE_SIZE);
-
-  useEffect(() => {
-    if (listMode !== "infinite" || kind !== "game" || detail) return;
-
-    const sentinel = gameSentinelRef.current;
-    if (!sentinel) return;
-    if (gameLimit >= filteredVersions.length) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (!entries[0]?.isIntersecting) return;
-        if (gameInfiniteBusy.current) return;
-        gameInfiniteBusy.current = true;
-        setGameLimit((prev) => prev + PAGE_SIZE);
-        requestAnimationFrame(() => {
-          gameInfiniteBusy.current = false;
-        });
-      },
-      { rootMargin: "120px" }
-    );
-
-    observer.observe(sentinel);
-    return () => observer.disconnect();
-  }, [listMode, kind, detail, gameLimit, filteredVersions.length]);
-
+  // 社区资源的「游戏版本」筛选只列正式版，避免把快照/远古版本混进 Mod 兼容性选择。
   const versionOptions = useMemo(() => {
     const options = [{ value: "", label: "全部版本" }];
     const seen = new Set<string>();
@@ -1115,63 +961,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     const orderedSet = new Set(ordered);
     return [...ordered, ...raw.filter((id) => !orderedSet.has(id))];
   }, [projectInfo, detailProject, releaseVersions]);
-
-  const taskOf = (id: string) => tasks.find((task) => task.taskId === id);
-
-  const renderVersionCard = (version: VersionEntry) => {
-    const group = groupOf(version);
-
-    return (
-      <article
-        className={`dl-ver-tile${version.id === manifest?.latestRelease ? " latest" : ""}`}
-        key={version.id}
-        role="button"
-        tabIndex={0}
-        onClick={() => openDetail(version)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            openDetail(version);
-          }
-        }}
-      >
-        <span className="dl-ver-icon">
-          <McVersionIcon size={32} group={group} />
-        </span>
-
-        <div className="dl-ver-info">
-          <div className="dl-ver-top">
-            <strong>{version.id}</strong>
-            {version.id === manifest?.latestRelease && (
-              <span className="dl-ver-latest">最新</span>
-            )}
-          </div>
-          <div className="dl-ver-bottom">
-            {group !== "release" && (
-              <span className={`dl-ver-kind ${group}`}>{version.kind}</span>
-            )}
-            <span className="dl-ver-date">{dateOf(version.releaseTime)}</span>
-            {installState(version.id)}
-          </div>
-        </div>
-
-        <button
-          type="button"
-          className="btn outline dl-ver-install"
-          title="进入安装配置：选择加载器与实例名"
-          onClick={(event) => {
-            event.stopPropagation();
-            openDetail(version);
-          }}
-        >
-          <Package size={14} />
-          安装
-        </button>
-
-        <ChevronRight size={15} className="dl-ver-go" />
-      </article>
-    );
-  };
 
   const flyToTasks = useCallback(() => {
     const target = tasksNavRef.current;
@@ -1227,184 +1016,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     window.addEventListener("pointerdown", onPointerDown, true);
     return () => window.removeEventListener("pointerdown", onPointerDown, true);
   }, []);
-
-  const startInstall = async (versionId: string, name: string) => {
-    try {
-      await downloadApi.start(versionId, name || undefined, settings?.isolated ?? true);
-      taskMeta.current.set(name || versionId, {
-        title: `安装 ${name || versionId}`,
-        category: "原版游戏",
-        gameVersion: versionId,
-        createdAt: Date.now(),
-        iconUrl: "",
-      });
-      onToast(`已加入下载队列：${name || versionId}`);
-      flyToTasks();
-      return true;
-    } catch (error) {
-      onToast(errorText(error));
-      return false;
-    }
-  };
-
-  const nextInstanceName = (base: string) => {
-    if (!installedIds.has(base)) return base;
-    for (let index = 2; index < 1000; index += 1) {
-      const candidate = `${base}-${index}`;
-      if (!installedIds.has(candidate)) return candidate;
-    }
-    return `${base}-copy`;
-  };
-
-  const openDetail = (version: VersionEntry) => {
-    setDetail(version);
-    setDraftId(version.id);
-    setInstanceName(nextInstanceName(version.id));
-    nameEdited.current = false;
-    setLoaderKind("vanilla");
-    setLoaderVersions([]);
-    setLoaderVersion("");
-    setInstallDone("");
-  };
-
-  const loadLoaderVersions = async (id: string, gameVersion: string) => {
-    const label = LOADERS.find((loader) => loader.id === id)?.label ?? id;
-    // 连续切换加载器时只认最后一次请求，避免旧响应覆盖新选择。
-    const seq = ++loaderSeq.current;
-    setLoaderVersions([]);
-    setLoaderVersion("");
-    setLoaderLoading(true);
-    try {
-      const list = await downloadApi.listLoaderVersions(id, gameVersion.trim() || undefined);
-      if (seq !== loaderSeq.current) return;
-      if (!list.length) {
-        onToast(
-          gameVersion.trim()
-            ? `${label} 没有匹配 ${gameVersion.trim()} 的版本`
-            : `${label} 没有可安装的版本`
-        );
-        return;
-      }
-      const recommended = list.find((entry) => entry.stable);
-      // 推荐版本置顶，其余保持接口返回的顺序（通常是最新在前）。
-      const ordered = recommended
-        ? [recommended, ...list.filter((entry) => entry !== recommended)]
-        : list;
-      setLoaderVersions(ordered);
-      const picked = recommended?.version ?? list[0]?.version ?? "";
-      setLoaderVersion(picked);
-      // 名称没被手动改过时，自动追加加载器名与版本：1.21.11-fabric-0.16.10
-      if (!nameEdited.current && picked) {
-        setInstanceName(nextInstanceName(`${gameVersion}-${id}-${picked}`));
-      }
-    } catch (error) {
-      if (seq === loaderSeq.current) onToast(errorText(error));
-    } finally {
-      if (seq === loaderSeq.current) setLoaderLoading(false);
-    }
-  };
-
-  const autoName = (loader: string, version?: string) => {
-    if (loader === "vanilla") return nextInstanceName(draftId);
-    return nextInstanceName(version ? `${draftId}-${loader}-${version}` : `${draftId}-${loader}`);
-  };
-
-  const pickLoader = (id: string) => {
-    setLoaderKind(id);
-    if (id === "vanilla") {
-      setLoaderVersions([]);
-      setLoaderVersion("");
-      if (!nameEdited.current) setInstanceName(autoName("vanilla"));
-      return;
-    }
-    if (!nameEdited.current) setInstanceName(autoName(id));
-    void loadLoaderVersions(id, draftId);
-  };
-
-  const installLoader = async () => {
-    if (!loaderPick || !loaderVersion) return;
-    const gameVersion = draftId.trim();
-    if (!gameVersion) {
-      onToast("请先选择游戏版本");
-      return;
-    }
-    setLoaderBusy(true);
-    try {
-      const name = instanceName.trim();
-      const taskId = await downloadApi.startLoaderInstall(
-        loaderPick.id,
-        gameVersion,
-        loaderVersion,
-        name || undefined,
-        settings?.isolated ?? true
-      );
-      taskMeta.current.set(taskId, {
-        title: `安装 ${loaderPick.label} ${loaderVersion}（${taskId}）`,
-        category: "加载器",
-        gameVersion,
-        createdAt: Date.now(),
-        iconUrl: "",
-      });
-      onToast(`已加入下载队列：${taskId}`);
-      flyToTasks();
-      setInstallDone(`已加入下载队列：${taskId}`);
-      setLoaderKind("vanilla");
-      setDetail(null);
-    } catch (error) {
-      onToast(errorText(error));
-    } finally {
-      setLoaderBusy(false);
-    }
-  };
-
-  const startFromDetail = async () => {
-    if (!desktop) {
-      onToast("下载需在桌面窗口中运行");
-      return;
-    }
-    const versionId = draftId.trim();
-    if (!versionId) {
-      onToast("请输入版本号");
-      return;
-    }
-    const name = instanceName.trim();
-    if (!name) {
-      onToast("请填写实例名");
-      return;
-    }
-    const started = await startInstall(versionId, name);
-    if (started) {
-      // 队列弹窗已展示详细进度，收起详情弹窗避免两层遮罩叠加。
-      setDetail(null);
-    }
-  };
-
-  const handlePause = (taskId: string) => {
-    downloadApi.pause(taskId).catch((error) => onToast(errorText(error)));
-  };
-
-  const handleResume = (taskId: string) => {
-    downloadApi.resume(taskId).catch((error) => onToast(errorText(error)));
-  };
-
-  const handleCancel = (taskId: string) => {
-    void confirm({
-      title: "取消下载",
-      message: "取消后任务会从队列移除，已下载的文件保留在磁盘上。",
-      confirmLabel: "取消任务",
-      cancelLabel: "继续下载",
-      danger: true,
-    }).then((ok) => {
-      if (ok) downloadApi.cancel(taskId).catch((error) => onToast(errorText(error)));
-    });
-  };
-
-  const handleClear = () => {
-    downloadApi
-      .clearFinished()
-      .then(() => setTasks((prev) => prev.filter((task) => !["done", "error", "cancelled"].includes(task.phase))))
-      .catch((error) => onToast(errorText(error)));
-  };
 
   const openProjectDetail = async (project: ProjectHit) => {
     const request = ++detailSeq.current;
@@ -1466,24 +1077,11 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   /// 社区资源安装：本体与前置逐个进队列，落盘目录由后端按实例隔离规则解析。
   const handleResourceInstall = async (request: InstallRequest) => {
     const dir = await downloadApi.resourceInstallDir(request.instance.id, request.kind);
-    const category = (KIND_CATEGORY as Record<string, string>)[request.kind] ?? "资源";
+    const group = KIND_GROUP[request.kind as DownloadKind] ?? "other";
     for (const entry of request.entries) {
       const label = `${entry.name} · ${request.instance.id}`;
       const taskId = `res:${request.instance.id}:${entry.fileName}`;
-      // 资源列表按文件名读取项目图标；下载失败时文件不存在，映射不会显示。
-      if (request.iconUrl) {
-        void downloadApi
-          .setResourceIcon(request.instance.id, entry.fileName, request.iconUrl)
-          .catch(() => undefined);
-      }
-      taskMeta.current.set(taskId, {
-        title: `安装 ${entry.name}`,
-        category,
-        gameVersion: request.instance.gameVersion,
-        createdAt: taskCreatedAt(),
-        iconUrl: request.iconUrl,
-      });
-      await downloadApi.startFile({
+      const payload = {
         taskId,
         label,
         url: entry.url,
@@ -1491,7 +1089,31 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         fileName: entry.fileName,
         sha1: entry.sha1,
         size: entry.size,
+      };
+      // 资源列表按文件名读取项目图标；下载失败时文件不存在，映射不会显示。
+      if (request.iconUrl) {
+        void downloadApi
+          .setResourceIcon(request.instance.id, entry.fileName, request.iconUrl)
+          .catch(() => undefined);
+      }
+      registerDownloadTask({
+        taskId,
+        name: `安装 ${entry.name}`,
+        kind: request.kind as DownloadKind,
+        group,
+        gameVersion: request.instance.gameVersion,
+        versionId: request.instance.gameVersion,
+        instanceId: request.instance.id,
+        createdAt: taskCreatedAt(),
+        icon: request.iconUrl,
+        retry: { kind: "file", payload },
       });
+      try {
+        await downloadApi.startFile(payload);
+      } catch (error) {
+        failDownloadTask(taskId, error);
+        throw error;
+      }
     }
     onToast(`已加入下载队列：${request.entries.length} 个文件装入 ${request.instance.id}`);
     closeProjectDetail();
@@ -1503,6 +1125,8 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     const entry = request.entries[0];
     if (!entry) throw new Error("整合包没有可下载文件");
     onToast("已开始安装整合包，进度见下载任务");
+    closeProjectDetail();
+    setTasksView(true);
     downloadApi
       .installModpackUrl({
         url: entry.url,
@@ -1526,7 +1150,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
           `整合包已安装：${report.instanceId}（${report.files} 个文件${skippedNote}）`
         );
         await refreshInstalled();
-        setTasks(await downloadApi.listTasks());
       })
       .catch((error) => onToast(`整合包安装失败：${errorText(error)}`));
   };
@@ -1569,50 +1192,115 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     }
     const label = `${downloadTarget.title} ${targetFile.versionNumber}`;
     const taskId = `res:${downloadTarget.id}`;
+    const payload = {
+      taskId,
+      label,
+      url: targetFile.url,
+      destDir: targetDir,
+      fileName: targetFile.fileName,
+      sha1: targetFile.sha1,
+      size: targetFile.size,
+    };
+    registerDownloadTask({
+      taskId,
+      name: `下载 ${zhOf(downloadTarget)?.zh ?? downloadTarget.title}`,
+      kind,
+      group: KIND_GROUP[kind],
+      gameVersion: targetFile.gameVersions[0] ?? gameVersion.trim(),
+      versionId: targetFile.gameVersions[0] ?? gameVersion.trim(),
+      instanceId: "",
+      createdAt: Date.now(),
+      icon: downloadTarget.iconUrl,
+      retry: { kind: "file", payload },
+    });
     try {
-      await downloadApi.startFile({
-        taskId,
-        label,
-        url: targetFile.url,
-        destDir: targetDir,
-        fileName: targetFile.fileName,
-        sha1: targetFile.sha1,
-        size: targetFile.size,
-      });
-      taskMeta.current.set(taskId, {
-        title: `下载 ${zhOf(downloadTarget)?.zh ?? downloadTarget.title}`,
-        category: KIND_CATEGORY[kind],
-        gameVersion: targetFile.gameVersions[0] ?? gameVersion.trim(),
-        createdAt: Date.now(),
-        iconUrl: downloadTarget.iconUrl,
-      });
+      await downloadApi.startFile(payload);
       onToast(`已加入下载队列：${zhOf(downloadTarget)?.zh ?? downloadTarget.title}`);
       closeDownloadTarget();
       closeProjectDetail();
       flyToTasks();
     } catch (error) {
+      failDownloadTask(taskId, error);
       onToast(errorText(error));
     }
   };
 
-  const taskState = (versionId: string) => {    const task = taskOf(versionId);
-    const busy =
-      task?.phase === "prepare" || task?.phase === "download" || task?.phase === "natives";
-    const percent =
-      task && task.totalBytes > 0 ? Math.round((task.doneBytes / task.totalBytes) * 100) : 0;
-    return { task, busy, percent };
+  const openResourceBrowse = (next: DownloadKind = kind === "game" ? "mod" : kind) => {
+    setTasksView(false);
+    setKind(next);
+    setQuery("");
+    setProjects([]);
+    setProjectLoaded(false);
+    setProjectPage(0);
+    setProjectTotal(0);
+    setCategory("");
+    setGameVersion("");
+    setLoaderFilter("");
   };
 
-  const installState = (versionId: string) => {
-    const { task, busy, percent } = taskState(versionId);
-    if (busy) {
-      const preparing = task?.phase === "prepare" && (task?.totalBytes ?? 0) === 0;
-      return <span className="dl-version-state busy">{preparing ? "准备" : `${percent}%`}</span>;
-    }
-    if (task?.phase === "paused") return <span className="dl-version-state">已暂停</span>;
-    if (task?.phase === "error") return <span className="dl-version-state error">失败</span>;
-    return null;
-  };
+  if (tasksView) {
+    return (
+      <div className="page dl-page dl-tasks-page" ref={rootRef}>
+        <header className="page-head">
+          <div>
+            <h1 className="page-title">下载中心</h1>
+            <p className="page-sub">{tasks.length} 个任务</p>
+          </div>
+          <div className="head-actions">
+            <button
+              type="button"
+              className="btn outline"
+              onClick={() => {
+                setTasksView(false);
+                setKind("game");
+              }}
+            >
+              <Download size={15} />
+              下载版本
+            </button>
+            <button type="button" className="btn outline" onClick={() => openResourceBrowse()}>
+              <Package size={15} />
+              社区资源
+            </button>
+            <button type="button" className="btn outline" onClick={() => void clearFinishedTasks()}>
+              <Trash2 size={15} />
+              清除已完成/失败
+            </button>
+          </div>
+        </header>
+        <DownloadTasks
+          onBrowse={() => {
+            setTasksView(false);
+            setKind("game");
+          }}
+        />
+      </div>
+    );
+  }
+
+  if (kind === "game") {
+    return (
+      <div className="page dl-page dlv-page" ref={rootRef}>
+        <GameDownloadFlow
+          manifest={manifest}
+          loadingManifest={loading}
+          manifestError={loadError}
+          onReloadManifest={() => {
+            void loadManifest(true);
+            refreshInstalled();
+          }}
+          installed={installed}
+          settings={settings}
+          desktop={desktop}
+          onBack={() => setTasksView(true)}
+          onOpenTasks={() => setTasksView(true)}
+          onBrowseResources={() => openResourceBrowse("mod")}
+          taskCount={tasks.length}
+          onToast={onToast}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="page dl-page" ref={rootRef}>
@@ -1627,11 +1315,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
             type="button"
             className="btn outline"
             onClick={() => {
-              if (kind === "game") {
-                void loadManifest(true);
-                refreshInstalled();
-                return;
-              }
               void loadProjects(0, false).then((loaded) => {
                 if (loaded) setProjectPage(0);
               });
@@ -1661,13 +1344,11 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                     onClick={() => {
                       if (value === "tasks") {
                         setTasksView(true);
-                        setDetail(null);
                         return;
                       }
                       setTasksView(false);
                       setKind(value);
                       setQuery("");
-                      setDetail(null);
                       setProjects([]);
                       setProjectLoaded(false);
                       setProjectPage(0);
@@ -1686,20 +1367,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
           ))}
         </nav>
 
-        <div className={`dl-body${tasksView ? " is-tasks" : ""}`}>
-          {tasksView && (
-            <DownloadTasks
-              tasks={tasks}
-              metaOf={(task) =>
-                taskMeta.current.get(task.taskId) ?? taskMeta.current.get(task.instanceId)
-              }
-              onPause={handlePause}
-              onResume={handleResume}
-              onCancel={handleCancel}
-              onClear={handleClear}
-            />
-          )}
-          {kind !== "game" && !detail && (
+        <div className="dl-body">
             <div className="dl-search-card" ref={filterRef}>
               <div className="dl-search-row">
                 <SearchField
@@ -1838,115 +1506,8 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                 </div>
               )}
             </div>
-          )}
 
-          {kind === "game" && (
-            <div className="dl-search-card">
-              <div className="dl-search-row">
-                <SearchField
-                  className="dl-search-input"
-                  placeholder="搜索版本号"
-                  value={query}
-                  onChange={(value) => {
-                    shownRows.current = 0;
-                    setGamePage(0);
-                    setGameLimit(PAGE_SIZE);
-                    setQuery(value);
-                  }}
-                />
-                <Select
-                  value={gameFilter}
-                  options={VERSION_FILTERS}
-                  onChange={(value) => {
-                    shownRows.current = 0;
-                    setGamePage(0);
-                    setGameLimit(PAGE_SIZE);
-                    setGameFilter(value as VersionFilter);
-                  }}
-                  ariaLabel="版本类型"
-                  triggerClassName="dl-version-filter"
-                />
-              </div>
-            </div>
-          )}
-
-          {kind === "game" ? (
-            <>
-              {!desktop && (
-                <EmptyState label="下载功能需在桌面窗口中运行" hint="请从桌面应用打开" />
-              )}
-              {desktop && loading && !manifest && <VersionListSkeleton />}
-              {desktop && loadError && !manifest && (
-                <ErrorState message={loadError} onRetry={() => loadManifest(true)} />
-              )}
-
-              {manifest && (
-                <>
-                  <div className="dl-version-list">
-                    {shownVersions.map(renderVersionCard)}
-
-                    {gameTotal === 0 && (
-                      <EmptyState label={KIND_EMPTY.game} hint="换个关键词或版本类型试试" />
-                    )}
-                  </div>
-
-                  {listMode === "infinite" && gameTotal > 0 && (
-                    <>
-                      {gameLimit < gameTotal && (
-                        <div className="dl-sentinel" ref={gameSentinelRef} />
-                      )}
-                      {gameLimit >= gameTotal && (
-                        <div className="dl-list-note">已加载全部 {gameTotal} 个版本</div>
-                      )}
-                    </>
-                  )}
-
-                  {listMode === "paged" && gameTotal > PAGE_SIZE && (
-                    <div className="dl-pager">
-                      <button
-                        type="button"
-                        className="dl-pager-btn"
-                        title="第一页"
-                        aria-label="第一页"
-                        disabled={gamePage === 0}
-                        onClick={() => setGamePage(0)}
-                      >
-                        <ChevronsLeft size={15} />
-                      </button>
-                      <button
-                        type="button"
-                        className="dl-pager-btn"
-                        title="上一页"
-                        aria-label="上一页"
-                        disabled={gamePage === 0}
-                        onClick={() => setGamePage((prev) => Math.max(0, prev - 1))}
-                      >
-                        <ChevronLeft size={15} />
-                      </button>
-                      <span className="dl-pager-current">{gamePage + 1}</span>
-                      <button
-                        type="button"
-                        className="dl-pager-btn"
-                        title="下一页"
-                        aria-label="下一页"
-                        disabled={(gamePage + 1) * PAGE_SIZE >= gameTotal}
-                        onClick={() => setGamePage((prev) => prev + 1)}
-                      >
-                        <ChevronRight size={15} />
-                      </button>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {manifest && (
-                <div className="dl-foot">
-                  {versions.length} 个版本 · {manifest.source}
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="row-list">
+          <div className="row-list">
               {shownProjects.map((project, index) => {
                 const zh = zhOf(project);
                 // 百科条目没有下载文件，单独分组显示，避免和可下载资源混在一起。
@@ -2176,7 +1737,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                 </div>
               )}
             </div>
-          )}
         </div>
       </div>
 
@@ -2492,185 +2052,6 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         onInstallPack={handleInstallPack}
       />
 
-      {/* 游戏版本安装弹窗：选择实例名与加载器后安装 */}
-      <Modal
-        open={detail !== null}
-        title={detail ? `安装 ${detail.id}` : "安装游戏"}
-        onClose={() => {
-          setInstallDone("");
-          setDetail(null);
-        }}
-        width={480}
-        className="dl-install-modal"
-      >
-        {detail && (
-          <div className="dl-install">            <div className="dl-install-version" data-modal-item>
-              <McVersionIcon size={38} group={groupOf(detail)} />
-              <div className="dl-install-version-main">
-                <div className="dl-install-version-name">
-                  {detail.id}
-                  <span className="dl-card-tag">{detail.kind}</span>
-                </div>
-                <div className="dl-install-version-sub">发布于 {dateOf(detail.releaseTime)}</div>
-              </div>
-            </div>
-
-            <label className="dl-field" data-modal-item>
-              <span>实例名</span>
-              <input
-                className="input"
-                value={instanceName}
-                onChange={(event) => {
-                  nameEdited.current = true;
-                  setInstanceName(event.target.value);
-                }}
-                placeholder="用于区分同版本的多个实例"
-                aria-label="实例名"
-              />
-            </label>
-
-            <div className="dl-field" data-modal-item>
-              <span>模组加载器</span>
-              <Select
-                value={loaderKind}
-                options={[
-                  { value: "vanilla", label: "原版（不安装加载器）" },
-                  ...LOADERS.map((loader) => ({
-                    value: loader.id,
-                    label: loader.label,
-                    hint: loader.note,
-                  })),
-                ]}
-                onChange={pickLoader}
-                ariaLabel="模组加载器"
-                triggerClassName="dl-pick-select"
-              />
-            </div>
-
-            {loaderPick && (
-              <div className="dl-field" data-modal-item>
-                <span>{loaderPick.label} 版本</span>
-                {loaderLoading ? (
-                  <SelectSkeleton label="正在读取加载器版本" />
-                ) : loaderVersions.length > 0 ? (
-                  <Select
-                    value={loaderVersion}
-                    options={loaderVersions.map((entry) => ({
-                      value: entry.version,
-                      label: entry.version,
-                      hint: entry.stable ? "推荐" : undefined,
-                    }))}
-                    onChange={(value) => {
-                      setLoaderVersion(value);
-                      if (!nameEdited.current && value) {
-                        setInstanceName(
-                          nextInstanceName(`${draftId}-${loaderPick.id}-${value}`)
-                        );
-                      }
-                    }}
-                    ariaLabel="加载器版本"
-                    triggerClassName="dl-pick-select"
-                  />
-                ) : (
-                  <span className="dl-pick-empty">
-                    {detail.id} 没有可用的 {loaderPick.label}，换个游戏版本
-                  </span>
-                )}
-              </div>
-            )}
-
-            {installDone && (
-              <div className="dl-install-done" data-modal-item>
-                <Check size={15} />
-                {installDone}
-              </div>
-            )}
-
-            {(() => {
-              // 安装阶段同时展示后端任务的实时进度，prepare 阶段也能看到具体动作。
-              const running = tasks.find(
-                (task) =>
-                  (task.instanceId || task.versionId) === instanceName.trim() &&
-                  !["done", "error", "cancelled"].includes(task.phase)
-              );
-              if (!running) return null;
-              return (
-                <div className="dl-install-live" data-modal-item>
-                  <span className="dl-install-live-row">
-                    <span>{running.message || "正在准备下载"}</span>
-                    <span>{taskPercent(running)}%</span>
-                  </span>
-                  <span className="dl-install-live-track">
-                    <span
-                      className="dl-install-live-fill"
-                      style={{ width: `${Math.max(3, taskPercent(running))}%` }}
-                    />
-                  </span>
-                </div>
-              );
-            })()}
-
-            <div className="dl-install-hint" data-modal-item>
-              {installDone
-                ? "下载在后台进行，关闭窗口不会中断；可随时在下载中心的进度条查看。"
-                : loaderPick
-                  ? `将下载 ${detail.id} 原版 + ${loaderPick.label} ${loaderVersion}，实例名 ${instanceName || detail.id}`
-                  : `将下载 ${detail.id} 原版客户端，实例名 ${instanceName || detail.id}`}
-            </div>
-
-            <div className="dl-install-foot" data-modal-item>
-              <button
-                type="button"
-                className="btn outline"
-                onClick={() => {
-                  setInstallDone("");
-                  setDetail(null);
-                }}
-              >
-                {installDone ? "关闭" : "取消"}
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={loaderBusy || (installDone === "" && loaderPick !== null && !loaderVersion)}
-                onClick={() => {
-                  if (installDone) {
-                    setInstallDone("");
-                    setDetail(null);
-                    return;
-                  }
-                  void (loaderPick ? installLoader() : startFromDetail());
-                }}
-              >
-                {installDone ? (
-                  <>
-                    <ChevronRight size={15} />
-                    后台运行
-                  </>
-                ) : loaderBusy ? (
-                  <>
-                    <RotateCw size={15} className="animate-spin" />
-                    正在加入队列
-                  </>
-                ) : (
-                  <>
-                    <Download size={15} />
-                    下载并安装
-                  </>
-                )}
-              </button>
-            </div>
-
-            {loaderBusy && (
-              <p className="dl-install-progress">
-                正在创建后台安装任务，完成后可在下载队列查看进度、暂停或取消。
-              </p>
-            )}
-          </div>
-        )}
-      </Modal>
-
-      {confirmDialog}
     </div>
   );
 }

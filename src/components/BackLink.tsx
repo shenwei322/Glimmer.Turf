@@ -7,9 +7,9 @@ interface BackLinkProps {
 
 export function BackLink({ onBack, label = "返回" }: BackLinkProps) {
   return (
-    <button type="button" className="back-link" onClick={onBack}>
+    <button type="button" className="back-link" onClick={onBack} aria-label={label} title={label}>
       <ArrowLeft size={14} />
-      {label}
+      <span>{label}</span>
     </button>
   );
 }

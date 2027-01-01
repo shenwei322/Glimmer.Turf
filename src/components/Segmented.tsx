@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import gsap from "gsap";
+import { prefersReducedMotion } from "../lib/motion";
 
 interface SegmentedProps<T extends string> {
   value: T;
@@ -16,6 +17,7 @@ export function Segmented<T extends string>({
 }: SegmentedProps<T>) {
   const rootRef = useRef<HTMLDivElement>(null);
   const firstRun = useRef(true);
+  const lastValue = useRef(value);
 
   useLayoutEffect(() => {
     const root = rootRef.current;
@@ -24,15 +26,18 @@ export function Segmented<T extends string>({
     const active = root.querySelector<HTMLElement>("button.on");
     if (!active) return;
 
-    if (firstRun.current) {
+    if (firstRun.current || lastValue.current === value || prefersReducedMotion()) {
       firstRun.current = false;
+      lastValue.current = value;
+      gsap.set(active, { clearProps: "transform" });
       return;
     }
+    lastValue.current = value;
 
     const tween = gsap.fromTo(
       active,
-      { scale: 0.94 },
-      { scale: 1, duration: 0.26, ease: "back.out(2)" }
+      { scale: 0.97 },
+      { scale: 1, duration: 0.16, ease: "power2.out", clearProps: "transform" }
     );
 
     return () => {

@@ -20,6 +20,9 @@ export const ACCENT_PRESETS = [
 
 const STORAGE_KEY = "turf.appearance";
 const MAX_BACKGROUND_BYTES = 12 * 1024 * 1024;
+/// 默认主题色下推导出的可访问强调色，与 index.css :root 的静态回退值一致。
+const DEFAULT_ACCENT_STRONG = "#2e713f";
+const DEFAULT_ACCENT_HOVER = "#2a683a";
 
 function hexToRgb(hex: string): [number, number, number] {
   const value = hex.replace("#", "");
@@ -35,13 +38,6 @@ function hexToRgb(hex: string): [number, number, number] {
   return [(parsed >> 16) & 255, (parsed >> 8) & 255, parsed & 255];
 }
 
-function shade(hex: string, delta: number): string {
-  const [r, g, b] = hexToRgb(hex).map((channel) =>
-    Math.max(0, Math.min(255, channel + delta))
-  );
-  return `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
-}
-
 function mix(hex: string, target: [number, number, number], ratio: number): string {
   const [r, g, b] = hexToRgb(hex).map((channel, index) =>
     Math.round(channel + (target[index] - channel) * ratio)
@@ -49,10 +45,72 @@ function mix(hex: string, target: [number, number, number], ratio: number): stri
   return `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
 }
 
-/// 默认主题色下这两个派生色的原值；自定义色无法用公式精确复现（最佳拟合仍差 2–10），
-/// 所以默认色直接用原值，保证默认外观与改造前逐像素一致。
-const DEFAULT_DEEP_RGB = "45, 118, 63";
-const DEFAULT_ON_SOFT = "#6fae81";
+function relativeLuminance(hex: string) {
+  const channels = hexToRgb(hex).map((value) => {
+    const channel = value / 255;
+    return channel <= 0.03928 ? channel / 12.92 : Math.pow((channel + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(left: string, right: string) {
+  const light = Math.max(relativeLuminance(left), relativeLuminance(right));
+  const dark = Math.min(relativeLuminance(left), relativeLuminance(right));
+  return (light + 0.05) / (dark + 0.05);
+}
+
+function softTintOf(base: string) {
+  return mix(base, [242, 245, 242], 0.12);
+}
+
+/// 主题色同时承担文字、图标、描边与实心按钮底色。原始浅色/高亮色配白字或叠在强调浅底上
+/// 对比度不足，这里保持色相不变、只压暗到白字 ≥ 5.5:1 且浅底文字 ≥ 4.6:1；色板与
+/// 浅色底仍使用用户原始 RGB。
+function ensureAccentContrast(color: string) {
+  if (contrastRatio(color, "#ffffff") >= 5.5 && contrastRatio(color, softTintOf(color)) >= 4.6) {
+    return color;
+  }
+  let low = 0;
+  let high = 1;
+  for (let step = 0; step < 28; step += 1) {
+    const mid = (low + high) / 2;
+    const candidate = mix(color, [0, 0, 0], mid);
+    if (
+      contrastRatio(candidate, "#ffffff") >= 5.5 &&
+      contrastRatio(candidate, softTintOf(color)) >= 4.6
+    ) {
+      high = mid;
+    } else {
+      low = mid;
+    }
+  }
+  return mix(color, [0, 0, 0], high);
+}
+
+interface AccentScale {
+  base: string;
+  accent: string;
+  hover: string;
+  deepRgb: string;
+}
+
+export function deriveAccentScale(base: string): AccentScale {
+  if (base.toLowerCase() === DEFAULT_ACCENT) {
+    return {
+      base,
+      accent: DEFAULT_ACCENT_STRONG,
+      hover: DEFAULT_ACCENT_HOVER,
+      deepRgb: hexToRgb(mix(DEFAULT_ACCENT_STRONG, [0, 0, 0], 0.25)).join(", "),
+    };
+  }
+  const accent = ensureAccentContrast(base);
+  return {
+    base,
+    accent,
+    hover: mix(accent, [0, 0, 0], 0.08),
+    deepRgb: hexToRgb(mix(accent, [0, 0, 0], 0.25)).join(", "),
+  };
+}
 
 export function loadAppearance(): Appearance {
   try {
@@ -73,21 +131,16 @@ export function loadAppearance(): Appearance {
 export function applyAppearance(appearance: Appearance) {
   const root = document.documentElement;
   const [r, g, b] = hexToRgb(appearance.accent);
-  const isDefault = appearance.accent.toLowerCase() === DEFAULT_ACCENT;
-  root.style.setProperty("--accent", appearance.accent);
-  root.style.setProperty("--accent-hover", shade(appearance.accent, -12));
+  const scale = deriveAccentScale(appearance.accent);
+  root.style.setProperty("--accent-base", appearance.accent);
+  root.style.setProperty("--accent", scale.accent);
+  root.style.setProperty("--accent-hover", scale.hover);
   root.style.setProperty("--accent-soft", `rgba(${r}, ${g}, ${b}, 0.12)`);
   // CSS 里所有强调色透明度都写 rgba(var(--accent-rgb), X)，换色时必须同步这三个派生值，
   // 否则页面里的选中态、描边、焦点环与投影会停留在旧主题色。
   root.style.setProperty("--accent-rgb", `${r}, ${g}, ${b}`);
-  root.style.setProperty(
-    "--accent-deep-rgb",
-    isDefault ? DEFAULT_DEEP_RGB : hexToRgb(mix(appearance.accent, [0, 0, 0], 0.25)).join(", ")
-  );
-  root.style.setProperty(
-    "--accent-on-soft",
-    isDefault ? DEFAULT_ON_SOFT : mix(appearance.accent, [255, 255, 255], 0.22)
-  );
+  root.style.setProperty("--accent-deep-rgb", scale.deepRgb);
+  root.style.setProperty("--accent-on-soft", scale.hover);
   root.style.setProperty(
     "--app-bg",
     appearance.background ? `url("${appearance.background}")` : "none"

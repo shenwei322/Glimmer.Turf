@@ -7,6 +7,8 @@ interface SearchFieldProps {
   placeholder: string;
   ariaLabel?: string;
   className?: string;
+  ariaControls?: string;
+  ariaExpanded?: boolean;
 }
 
 /// 统一的搜索输入：可清除、Esc 清空、按 `/` 在非输入状态快捷聚焦当前页搜索框。
@@ -16,6 +18,8 @@ export function SearchField({
   placeholder,
   ariaLabel,
   className,
+  ariaControls,
+  ariaExpanded,
 }: SearchFieldProps) {
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -54,6 +58,8 @@ export function SearchField({
         type="text"
         placeholder={placeholder}
         aria-label={ariaLabel ?? placeholder}
+        aria-controls={ariaControls}
+        aria-expanded={ariaExpanded}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {

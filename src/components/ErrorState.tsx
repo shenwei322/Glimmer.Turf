@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import gsap from "gsap";
 import { RefreshCw, TriangleAlert } from "lucide-react";
+import { prefersReducedMotion } from "../lib/motion";
 
 interface ErrorStateProps {
   message: string;
@@ -10,64 +11,32 @@ interface ErrorStateProps {
 
 export function ErrorState({ message, onRetry, retryLabel = "重试" }: ErrorStateProps) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const entered = useRef(false);
 
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return;
+    const targets = ".error-state-icon, .error-state-message, .error-state-action";
+
+    if (entered.current || prefersReducedMotion()) {
+      entered.current = true;
+      gsap.set(root.querySelectorAll(targets), { clearProps: "opacity,transform" });
+      return;
+    }
+    entered.current = true;
 
     const ctx = gsap.context(() => {
-      gsap.fromTo(
-        ".error-state-icon",
-        { scale: 0.7, opacity: 0 },
-        { scale: 1, opacity: 1, duration: 0.3, ease: "back.out(2.2)" }
-      );
-      gsap.fromTo(
-        ".error-state-icon svg",
-        { rotate: -12 },
-        { rotate: 0, duration: 0.42, ease: "power2.out" }
-      );
-      gsap.fromTo(
-        ".error-state-message",
-        { y: 8, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.3, ease: "power3.out", delay: 0.06 }
-      );
-      gsap.fromTo(
-        ".error-state-action",
-        { y: 6, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.28, ease: "power3.out", delay: 0.12 }
-      );
+      gsap.fromTo(targets, { opacity: 0, y: 6 }, {
+        opacity: 1,
+        y: 0,
+        duration: 0.28,
+        stagger: 0.05,
+        ease: "power3.out",
+        clearProps: "opacity,transform",
+      });
     }, root);
 
-    const ring = gsap.fromTo(
-      ".error-state-ring",
-      { scale: 0.85, opacity: 0.5 },
-      {
-        scale: 1.25,
-        opacity: 0,
-        duration: 1.5,
-        ease: "power1.out",
-        repeat: -1,
-        repeatDelay: 0.35,
-      }
-    );
-
-    const shake = gsap.fromTo(
-      ".error-state-icon",
-      { x: -2 },
-      {
-        x: 2,
-        duration: 0.11,
-        ease: "power1.inOut",
-        repeat: 3,
-        yoyo: true,
-        delay: 0.3,
-        clearProps: "x",
-      }
-    );
-
     return () => {
-      ring.kill();
-      shake.kill();
       ctx.revert();
     };
   }, [message]);

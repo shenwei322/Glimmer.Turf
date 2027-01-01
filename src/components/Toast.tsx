@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import gsap from "gsap";
 import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { dismissToast, subscribeToast, toastSnapshot, type ToastItem } from "../lib/toast";
+import { prefersReducedMotion } from "../lib/motion";
 
 const HOLD_SECONDS = 3.6;
 
@@ -36,13 +37,26 @@ function ToastCard({ item }: { item: ToastItem }) {
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element) return;
+    const reduced = prefersReducedMotion();
+
+    if (reduced) {
+      gsap.set(element, { opacity: 1, x: 0, scale: 1 });
+      gsap.set(barRef.current, { scaleX: 0 });
+      const timeline = gsap.timeline();
+      timeline.call(() => dismissToast(item.id), [], HOLD_SECONDS);
+      timelineRef.current = timeline;
+      return () => {
+        timeline.kill();
+        timelineRef.current = null;
+      };
+    }
 
     const timeline = gsap.timeline();
     timeline
       .fromTo(
         element,
-        { opacity: 0, x: 26, scale: 0.98 },
-        { opacity: 1, x: 0, scale: 1, duration: 0.26, ease: "power3.out" }
+        { opacity: 0, x: 12, scale: 0.98 },
+        { opacity: 1, x: 0, scale: 1, duration: 0.22, ease: "power3.out" }
       )
       .fromTo(
         barRef.current,
@@ -50,7 +64,7 @@ function ToastCard({ item }: { item: ToastItem }) {
         { scaleX: 0, duration: HOLD_SECONDS, ease: "none" },
         0
       )
-      .to(element, { opacity: 0, x: 14, duration: 0.22, ease: "power2.in" })
+      .to(element, { opacity: 0, x: 8, duration: 0.18, ease: "power2.out" })
       .call(() => dismissToast(item.id));
 
     timelineRef.current = timeline;
@@ -71,11 +85,15 @@ function ToastCard({ item }: { item: ToastItem }) {
 
     timeline.kill();
     timelineRef.current = null;
+    if (prefersReducedMotion()) {
+      dismissToast(item.id);
+      return;
+    }
     gsap.to(element, {
       opacity: 0,
-      x: 14,
+      x: 8,
       duration: 0.16,
-      ease: "power2.in",
+      ease: "power2.out",
       onComplete: () => dismissToast(item.id),
     });
   };

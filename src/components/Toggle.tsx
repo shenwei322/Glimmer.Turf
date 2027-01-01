@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from "react";
 import gsap from "gsap";
+import { prefersReducedMotion } from "../lib/motion";
 
 interface ToggleProps {
   checked: boolean;
@@ -10,18 +11,34 @@ interface ToggleProps {
 export function Toggle({ checked, onChange, label }: ToggleProps) {
   const knobRef = useRef<HTMLSpanElement>(null);
   const firstRun = useRef(true);
+  const lastChecked = useRef(checked);
+  const tweenRef = useRef<gsap.core.Tween | null>(null);
 
   useLayoutEffect(() => {
     const knob = knobRef.current;
     if (!knob) return;
+    const target = checked ? 16 : 0;
 
-    if (firstRun.current) {
+    if (
+      firstRun.current ||
+      lastChecked.current === checked ||
+      prefersReducedMotion()
+    ) {
       firstRun.current = false;
-      gsap.set(knob, { x: checked ? 16 : 0 });
+      lastChecked.current = checked;
+      tweenRef.current?.kill();
+      tweenRef.current = null;
+      gsap.set(knob, { x: target });
       return;
     }
 
-    gsap.to(knob, { x: checked ? 16 : 0, duration: 0.28, ease: "power3.out" });
+    lastChecked.current = checked;
+    tweenRef.current?.kill();
+    tweenRef.current = gsap.to(knob, { x: target, duration: 0.26, ease: "power3.out" });
+    return () => {
+      tweenRef.current?.kill();
+      tweenRef.current = null;
+    };
   }, [checked]);
 
   return (
@@ -29,7 +46,7 @@ export function Toggle({ checked, onChange, label }: ToggleProps) {
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={label}
+      aria-label={label ?? "切换开关"}
       className={`switch${checked ? " is-on" : ""}`}
       onClick={() => onChange(!checked)}
     >

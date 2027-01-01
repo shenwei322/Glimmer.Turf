@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef } from "react";
 import gsap from "gsap";
 import { Loader2 } from "lucide-react";
+import { prefersReducedMotion } from "../lib/motion";
 
 interface LoadingStateProps {
   label: string;
@@ -9,25 +10,33 @@ interface LoadingStateProps {
 
 export function LoadingState({ label, hint }: LoadingStateProps) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const entered = useRef(false);
 
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!root) return;
+    const targets = ".loading-state-icon, .loading-state-text > *";
+    const dotNodes = root.querySelectorAll<HTMLElement>(".loading-state-dot");
+    const spinnerNodes = root.querySelectorAll<HTMLElement>(".loading-state-spinner");
+
+    if (entered.current || prefersReducedMotion()) {
+      entered.current = true;
+      gsap.set(root.querySelectorAll(targets), { clearProps: "opacity,transform" });
+      gsap.set(dotNodes, { clearProps: "opacity,transform" });
+      gsap.set(spinnerNodes, { clearProps: "transform" });
+      return;
+    }
+    entered.current = true;
 
     const ctx = gsap.context(() => {
       gsap.fromTo(
-        ".loading-state-icon",
-        { scale: 0.82, opacity: 0 },
-        { scale: 1, opacity: 1, duration: 0.34, ease: "power3.out" }
-      );
-      gsap.fromTo(
-        ".loading-state-text > *",
-        { y: 8, opacity: 0 },
-        { y: 0, opacity: 1, duration: 0.3, stagger: 0.06, ease: "power3.out", delay: 0.05 }
+        targets,
+        { y: 6, opacity: 0 },
+        { y: 0, opacity: 1, duration: 0.28, stagger: 0.05, ease: "power3.out" }
       );
     }, root);
 
-    const spin = gsap.to(".loading-state-spinner", {
+    const spin = gsap.to(spinnerNodes, {
       rotate: 360,
       duration: 0.95,
       ease: "none",
@@ -35,7 +44,7 @@ export function LoadingState({ label, hint }: LoadingStateProps) {
       transformOrigin: "50% 50%",
     });
 
-    const dots = gsap.to(".loading-state-dot", {
+    const dotTween = gsap.to(dotNodes, {
       opacity: 0.25,
       scale: 0.7,
       duration: 0.42,
@@ -47,9 +56,9 @@ export function LoadingState({ label, hint }: LoadingStateProps) {
 
     return () => {
       spin.kill();
-      dots.kill();
+      dotTween.kill();
       ctx.revert();
-      gsap.set(".loading-state-dot", { clearProps: "opacity,transform" });
+      gsap.set(dotNodes, { clearProps: "opacity,transform" });
     };
   }, []);
 

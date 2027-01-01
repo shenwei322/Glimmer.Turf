@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { Check, Info, Layers, X } from "lucide-react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { Box, CircleCheck, CircleX, Download, Info, Layers, TriangleAlert } from "lucide-react";
 import { Modal } from "./Modal";
 import { Select } from "./Select";
 import { LoadingState } from "./LoadingState";
@@ -77,6 +77,67 @@ function resourcesOf(
 
 const EMPTY_NAMES: ReadonlySet<string> = new Set();
 
+function SafeImage({ src, fallback }: { src?: string | null; fallback: ReactNode }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  const url = src?.trim();
+  if (!url || failed === url) return <>{fallback}</>;
+  return <img src={url} alt="" loading="lazy" onError={() => setFailed(url)} />;
+}
+
+const CHECK_ICONS = { ok: CircleCheck, info: Info, warn: TriangleAlert, fail: CircleX };
+
+interface CheckResult {
+  status: keyof typeof CHECK_ICONS;
+  message: string;
+}
+
+interface InstallCheckProps {
+  label: string;
+  result: CheckResult;
+}
+
+function InstallCheck({ label, result }: InstallCheckProps) {
+  const Icon = CHECK_ICONS[result.status];
+  return (
+    <li className={`res-check is-${result.status}`}>
+      <Icon size={16} strokeWidth={1.9} aria-hidden="true" />
+      <strong>{label}</strong>
+      <span>{result.message}</span>
+    </li>
+  );
+}
+
+function versionDetails(entry: ProjectVersion) {
+  return [entry.gameVersions.slice(0, 4).join(" / "), entry.loaders.join(" / ")]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function joinLimited(values: Iterable<string>, limit = 4) {
+  const list = [...values];
+  if (list.length === 0) return "";
+  if (list.length <= limit) return list.join(" / ");
+  return `${list.slice(0, limit).join(" / ")} 等 ${list.length} 项`;
+}
+
+/// 说明资源实际支持的加载器与游戏版本，避免只给一句“没有兼容版本”。
+function incompatibilityReason(instance: InstalledVersion, kind: string, versions: ProjectVersion[]) {
+  const target = `该实例（MC ${instance.gameVersion || "未知"} · ${instance.loader}）`;
+  if (versions.length === 0) return `${target}没有可安装的版本`;
+  const loaders = new Set<string>();
+  const games = new Set<string>();
+  for (const entry of versions) {
+    for (const loader of entry.loaders) loaders.add(loader);
+    for (const game of entry.gameVersions) games.add(game);
+  }
+  const gameText = joinLimited(games);
+  if (kind === "mod") {
+    const loaderText = joinLimited(loaders);
+    return `${target}不兼容：该资源仅支持 ${loaderText || "未声明加载器"} 加载器${gameText ? `、游戏版本 ${gameText}` : ""}，没有同时匹配的版本。`;
+  }
+  return `${target}不兼容：该资源仅支持游戏版本 ${gameText || "未知"}，没有匹配的版本。`;
+}
+
 export function ResourceInstallDialog({
   open,
   project,
@@ -96,6 +157,7 @@ export function ResourceInstallDialog({
   const [versionId, setVersionId] = useState("");
   const [error, setError] = useState("");
   const [starting, setStarting] = useState(false);
+  const [versionsNonce, setVersionsNonce] = useState(0);
   const [session, setSession] = useState(() => ({ open, key: openKey, token: 0 }));
   const [versionsState, setVersionsState] = useState<{
     key: string;
@@ -105,11 +167,12 @@ export function ResourceInstallDialog({
   }>({ key: "", loading: false, error: "", list: [] });
   const [installedState, setInstalledState] = useState<{
     key: string;
-    names: ReadonlySet<string>;
+    names: ReadonlySet<string> | null;
   }>({ key: "", names: EMPTY_NAMES });
   const [depsState, setDepsState] = useState<{
     key: string;
     loading: boolean;
+    failed?: boolean;
     list: ResolvedDependency[];
   }>({ key: "", loading: false, list: [] });
   const [freeState, setFreeState] = useState<{ key: string; value: number | null }>({
@@ -124,7 +187,9 @@ export function ResourceInstallDialog({
   const instance = usable.find((entry) => entry.id === instanceId) ?? null;
 
   const versionsKey =
-    open && project && !versions ? `${session.token}|${project.source}|${project.id}` : "";
+    open && project && !versions
+      ? `${session.token}|${project.source}|${project.id}|${versionsNonce}`
+      : "";
   const loadedVersions =
     versionsKey !== "" && versionsState.key === versionsKey ? versionsState.list : [];
   const versionsLoading =
@@ -174,8 +239,9 @@ export function ResourceInstallDialog({
   }
 
   const installedKey = open && instance && !isPack ? `${instance.id}|${kind}` : "";
+  const checkingFiles = Boolean(installedKey) && installedState.key !== installedKey;
   const installed =
-    installedKey !== "" && installedState.key === installedKey ? installedState.names : EMPTY_NAMES;
+    installedKey && !checkingFiles ? installedState.names ?? EMPTY_NAMES : EMPTY_NAMES;
 
   const depsKey =
     open && project && project.source === "modrinth" && kind === "mod" && version && instance
@@ -225,7 +291,7 @@ export function ResourceInstallDialog({
         }
       })
       .catch(() => {
-        if (!cancelled) setInstalledState({ key: installedKey, names: EMPTY_NAMES });
+        if (!cancelled) setInstalledState({ key: installedKey, names: null });
       });
     return () => {
       cancelled = true;
@@ -240,7 +306,7 @@ export function ResourceInstallDialog({
         if (!cancelled) setDepsState({ key: depsKey, loading: false, list });
       })
       .catch(() => {
-        if (!cancelled) setDepsState({ key: depsKey, loading: false, list: [] });
+        if (!cancelled) setDepsState({ key: depsKey, loading: false, failed: true, list: [] });
       });
     return () => {
       cancelled = true;
@@ -253,7 +319,7 @@ export function ResourceInstallDialog({
       dependency.file.url &&
       !installed.has(dependency.file.fileName.toLowerCase())
   );
-  const unresolved = deps.filter((dependency) => dependency.missing);
+  const manualCount = deps.filter((dependency) => !dependency.file?.url).length;
 
   // 前置检查：目标盘剩余空间，装之前先看会不会写到满盘。
   useEffect(() => {
@@ -277,10 +343,11 @@ export function ResourceInstallDialog({
   const totalBytes =
     (mainFile?.size ?? 0) +
     pending.reduce((sum, dependency) => sum + (dependency.file?.size ?? 0), 0);
-  const incompatible = !isPack && Boolean(instance) && compatible.length === 0;
+  const infoUnavailable = versionsLoading || Boolean(versionsError);
+  const incompatible =
+    !isPack && Boolean(instance) && !infoUnavailable && compatible.length === 0;
   const conflict = Boolean(mainFile) && installed.has(mainFile?.fileName.toLowerCase() ?? "");
   const spaceShort = freeBytes !== null && totalBytes > 0 && freeBytes < totalBytes;
-  const missingCount = unresolved.length;
   const checksBlocked = incompatible || spaceShort;
 
   const handleInstall = async () => {
@@ -300,6 +367,14 @@ export function ResourceInstallDialog({
     if (!main.url) {
       // CurseForge 里作者禁止第三方分发时 downloadUrl 为空，交给用户去项目页手动取。
       setError("该文件不提供直链下载，请打开项目页手动下载");
+      return;
+    }
+    if (checksBlocked) {
+      setError(
+        incompatible && instance
+          ? incompatibilityReason(instance, kind, allVersions)
+          : "磁盘剩余空间不足，请先清理磁盘后再安装"
+      );
       return;
     }
 
@@ -356,282 +431,228 @@ export function ResourceInstallDialog({
 
   const blocked = starting || depsLoading || !version || (!isPack && !instance) || checksBlocked;
 
+  const source = project?.source === "curseforge" ? "CurseForge" : "Modrinth";
+  const target = instance ? `MC ${instance.gameVersion || "未知"} · ${instance.loader}` : "";
+  const checkingSpace = Boolean(freeKey) && freeState.key !== freeKey;
+  const resolving = depsLoading || (Boolean(depsKey) && checkingFiles);
+  const versionLabel = version?.versionNumber || version?.name;
+  const packDetails = isPack && version ? versionDetails(version) : "";
+  const installLabel = isPack ? "安装整合包" : conflict ? "覆盖安装" : "安装";
+  const startingLabel = isPack ? "正在开始安装" : "正在加入下载队列";
+
+  function dependencyCheck(): CheckResult {
+    if (!depsKey) {
+      return { status: "info", message: "仅安装本体，请按项目页说明手动补齐前置模组" };
+    }
+    if (resolving) return { status: "info", message: "正在检查前置模组…" };
+    if (depsState.failed) {
+      return { status: "warn", message: "无法解析前置模组，请在项目页确认依赖" };
+    }
+    if (manualCount > 0) {
+      return {
+        status: "warn",
+        message: `${manualCount} 个需手动补齐，缺少前置可能导致启动失败`,
+      };
+    }
+    if (!deps.length) return { status: "ok", message: "无需安装前置模组" };
+    if (!pending.length) return { status: "ok", message: "所需前置模组均已安装" };
+    const skipped = deps.length - pending.length;
+    return {
+      status: "ok",
+      message: `随资源安装 ${pending.length} 个${skipped ? `，跳过已安装的 ${skipped} 个` : ""}`,
+    };
+  }
+
+  function spaceCheck(): CheckResult {
+    if (checkingSpace) return { status: "info", message: "正在检查可用空间…" };
+    if (freeBytes === null) return { status: "info", message: "未能读取可用空间" };
+    if (spaceShort) {
+      return {
+        status: "fail",
+        message: `仅剩 ${formatBytes(freeBytes)}，需要 ${formatBytes(totalBytes)}，请先清理磁盘`,
+      };
+    }
+    return {
+      status: totalBytes && !resolving ? "ok" : "info",
+      message: `可用 ${formatBytes(freeBytes)}`,
+    };
+  }
+
+  function fileCheck(): CheckResult {
+    if (!mainFile) return { status: "info", message: "当前版本没有可下载文件" };
+    if (checkingFiles) return { status: "info", message: "正在检查目标目录…" };
+    if (!installedState.names) return { status: "info", message: "未能读取目标目录" };
+    if (conflict) return { status: "warn", message: `将覆盖已有文件 ${mainFile.fileName}` };
+    return { status: "ok", message: "未发现同名文件" };
+  }
+
   return (
-    <Modal open={open} title={`安装 ${title}`} onClose={onClose} width={520}>
+    <Modal open={open} title="安装资源" onClose={onClose} width={616} className="res-install-modal">
       <div className="res-install">
-        <div className="res-install-head" data-modal-item>
-          <span className={`dl-mark ${kind}`}>
-            {project?.iconUrl ? (
-              <img src={project.iconUrl} alt="" />
-            ) : (
-              <Layers size={22} />
-            )}
-          </span>
-          <div className="res-install-head-main">
-            <strong>{title}</strong>
-            <span>
-              {KIND_LABEL[kind] ?? "资源"}
-              {project?.author ? ` · ${project.author}` : ""}
+        <div className="res-install-content">
+          <div className="res-install-head" data-modal-item>
+            <span className={`dl-mark ${kind}`}>
+              <SafeImage src={project?.iconUrl} fallback={<Layers size={24} />} />
             </span>
-          </div>
-        </div>
-
-        <div className="res-install-field" data-modal-item>
-          <span className="res-install-label">
-            {isPack ? "自动创建实例" : "安装到实例"}
-          </span>
-          {isPack ? (
-            <p className="res-install-hint">
-              不再选择已有实例：将按整合包清单自动安装对应游戏版本与加载器，安装完成后新建实例。
-            </p>
-          ) : usable.length === 0 ? (
-            <p className="res-install-hint">
-              {instances.length === 0
-                ? "还没有实例，请先在「实例管理」里安装一个游戏版本"
-                : "没有可接收该资源的实例：模组只能装进带加载器的实例"}
-            </p>
-          ) : (
-            <div className="res-install-instances">
-              {usable.map((entry) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  className={`res-install-instance${entry.id === instanceId ? " is-active" : ""}`}
-                  onClick={() => setInstanceId(entry.id)}
-                >
-                  <span className="res-install-dot" aria-hidden="true" />
-                  <span className="res-install-instance-main">
-                    <strong>{entry.id}</strong>
-                    <span>
-                      {entry.gameVersion ? `MC ${entry.gameVersion}` : "版本未知"} · {entry.loader}
-                    </span>
-                  </span>
-                </button>
-              ))}
+            <div className="res-install-head-main">
+              <div className="res-install-title">
+                <strong title={title}>{title}</strong>
+                <span className="badge accent">{KIND_LABEL[kind] ?? "资源"}</span>
+              </div>
+              <div className="res-install-meta">
+                {source}
+                {project?.author && <span title={project.author}>{project.author}</span>}
+              </div>
             </div>
-          )}
-        </div>
+          </div>
 
-        <div className="res-install-field" data-modal-item>
-          <span className="res-install-label">版本</span>
-          {versionsLoading ? (
-            <LoadingState label="正在读取版本列表" hint="从 Modrinth 获取可用文件" />
-          ) : versionsError ? (
-            <ErrorState message={versionsError} />
-          ) : !isPack && !instance ? (
-            <p className="res-install-hint">请先选择一个实例</p>
-          ) : compatible.length === 0 ? (
-            <p className="res-install-hint">
-              {isPack
-                ? "没有可安装的整合包版本"
-                : `该实例（MC ${instance?.gameVersion || "未知"} · ${instance?.loader}）没有兼容的版本`}
+          {!isPack && !instance ? (
+            <p className="res-install-note" data-modal-item>
+              <Info size={16} aria-hidden="true" />
+              {instances.length === 0
+                ? "还没有游戏实例，请先在下载中心安装一个游戏版本。"
+                : "模组需要加载器，请先安装带有加载器的游戏实例。"}
             </p>
           ) : (
-            <Select
-              value={versionId}
-              options={compatible.map((entry) => ({
-                value: entry.id,
-                label: entry.versionNumber || entry.name,
-                sub: entry.gameVersions.slice(0, 4).join(" "),
-                hint: entry.loaders.join(" / "),
-              }))}
-              onChange={setVersionId}
-              ariaLabel="选择要安装的版本"
-              triggerClassName="res-install-select"
-            />
+            <>
+              <div className="res-install-fields" data-modal-item>
+                {!isPack && instance && (
+                  <div className="res-install-field" title={instance.id}>
+                    <div className="res-install-label">
+                      目标实例
+                      <span>{target}</span>
+                    </div>
+                    <Select
+                      value={instance.id}
+                      options={usable.map((entry) => ({
+                        value: entry.id,
+                        label: entry.id,
+                        sub: `MC ${entry.gameVersion || "未知"} · ${entry.loader}`,
+                      }))}
+                      onChange={setInstanceId}
+                      ariaLabel={`目标实例，${instance.id}`}
+                      triggerClassName="res-install-select"
+                    />
+                  </div>
+                )}
+                <div className="res-install-field" title={versionLabel}>
+                  <div className="res-install-label">
+                    资源版本
+                    {version && <span>{packDetails || `${compatible.length} 个可选版本`}</span>}
+                  </div>
+                  {versionsLoading ? (
+                    <LoadingState label="正在读取版本列表" />
+                  ) : versionsError ? (
+                    <span className="res-install-placeholder">版本列表读取失败</span>
+                  ) : !version ? (
+                    <span className="res-install-placeholder">
+                      {isPack ? "没有可安装的整合包版本" : "没有兼容版本"}
+                    </span>
+                  ) : (
+                    <Select
+                      value={version.id}
+                      options={compatible.map((entry) => ({
+                        value: entry.id,
+                        label: entry.versionNumber || entry.name,
+                        sub: versionDetails(entry),
+                      }))}
+                      onChange={setVersionId}
+                      ariaLabel={`资源版本，${versionLabel}`}
+                      triggerClassName="res-install-select"
+                    />
+                  )}
+                </div>
+              </div>
+
+              {versionsError ? (
+                <ErrorState
+                  message={versionsError}
+                  onRetry={() => setVersionsNonce((value) => value + 1)}
+                />
+              ) : isPack ? (
+                <div className="res-install-note" data-modal-item>
+                  <Box size={18} aria-hidden="true" />
+                  <div>
+                    <strong>自动创建独立实例</strong>
+                    按整合包清单安装游戏和加载器。安装前不检查磁盘空间。
+                  </div>
+                </div>
+              ) : instance && !versionsLoading && (
+                <div className="res-install-field" data-modal-item>
+                  <div className="res-install-label">安装检查</div>
+                  <ul className="res-check-list">
+                    <InstallCheck
+                      label="兼容性"
+                      result={
+                        incompatible
+                          ? { status: "fail", message: incompatibilityReason(instance, kind, allVersions) }
+                          : { status: "ok", message: `与 ${target} 匹配` }
+                      }
+                    />
+                    {version && kind === "mod" && (
+                      <InstallCheck label="前置模组" result={dependencyCheck()} />
+                    )}
+                    {version && <InstallCheck label="磁盘空间" result={spaceCheck()} />}
+                    {version && <InstallCheck label="同名文件" result={fileCheck()} />}
+                  </ul>
+                </div>
+              )}
+
+              {deps.length > 0 && (
+                <div className="res-install-field">
+                  <div className="res-install-label">前置模组明细</div>
+                  <ul className="res-install-deps">
+                    {deps.map((dependency) => {
+                      const { file } = dependency;
+                      const done = file && installed.has(file.fileName.toLowerCase());
+                      const detail = dependency.missing
+                        ? "没有兼容文件"
+                        : !file?.url
+                          ? "不提供直链"
+                          : dependency.versionNumber || file.fileName;
+                      return (
+                        <li key={dependency.projectId} className="res-install-dep">
+                          <span className="res-install-dep-mark">
+                            <SafeImage src={dependency.iconUrl} fallback={<Layers size={14} />} />
+                          </span>
+                          <strong title={dependency.title}>{dependency.title}</strong>
+                          <span className="res-install-dep-version" title={detail}>{detail}</span>
+                          {!file?.url ? (
+                            <span className="badge warn">需手动安装</span>
+                          ) : done ? (
+                            <span className="badge">已安装</span>
+                          ) : (
+                            <span className="badge accent">随资源安装</span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+            </>
           )}
-        </div>
-
-        {kind === "mod" && project?.source === "modrinth" && instance && (
-          <div className="res-install-field" data-modal-item>
-            <span className="res-install-label">
-              前置模组{pending.length > 0 ? ` · 待安装 ${pending.length}` : ""}
-            </span>
-            {depsLoading ? (
-              <p className="res-install-hint">
-                <span className="res-install-spin" aria-hidden="true" />
-                正在解析前置模组
-              </p>
-            ) : deps.length === 0 ? (
-              <p className="res-install-hint">没有前置模组</p>
-            ) : (
-              <ul className="res-install-deps">
-                {deps.map((dependency) => {
-                  const done =
-                    Boolean(dependency.file) &&
-                    installed.has(dependency.file?.fileName.toLowerCase() ?? "");
-                  const noUrl = Boolean(dependency.file) && !dependency.file?.url;
-                  return (
-                    <li
-                      key={dependency.projectId}
-                      className={`res-install-dep${dependency.missing || noUrl ? " is-missing" : done ? " is-done" : ""}`}
-                    >
-                      <span className="res-install-dep-mark">
-                        {dependency.iconUrl ? (
-                          <img src={dependency.iconUrl} alt="" loading="lazy" />
-                        ) : (
-                          <Layers size={14} />
-                        )}
-                      </span>
-                      <span className="res-install-dep-main">
-                        <strong>{dependency.title}</strong>
-                        <span>
-                          {dependency.missing
-                            ? "没有与该实例兼容的文件"
-                            : noUrl
-                              ? "不提供直链，需要手动下载"
-                              : done
-                                ? "已安装，本次跳过"
-                                : dependency.versionNumber ||
-                                  dependency.file?.fileName ||
-                                  "待安装"}
-                        </span>
-                      </span>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {unresolved.length > 0 && (
-              <p className="res-install-warn">
-                有 {unresolved.length} 个前置在当前游戏版本 / 加载器下找不到文件，装好后可能无法启动。
-              </p>
-            )}
-          </div>
-        )}
-
-        {kind === "mod" && project && project.source !== "modrinth" && (
-          <p className="res-install-hint" data-modal-item>
-            CurseForge 来源只安装本体，前置请按项目页说明手动补齐。
-          </p>
-        )}
-
-        <div className="res-install-field" data-modal-item>
-          <span className="res-install-label">
-            前置检查
-            {checksBlocked && <span className="res-check-blocked">有阻塞项</span>}
-          </span>
-          <ul className="res-check-list">
-            <li
-              className={`res-check${incompatible ? " is-fail" : isPack || !instance ? " is-skip" : " is-ok"}`}
-            >
-              <span className="res-check-mark">
-                {incompatible ? <X size={13} /> : isPack || !instance ? <Info size={13} /> : <Check size={13} />}
-              </span>
-              <span className="res-check-text">
-                <strong>实例兼容性</strong>
-                <span>
-                  {isPack
-                    ? "整合包按清单新建实例，不校验现有实例"
-                    : !instance
-                      ? "选择实例后检查"
-                      : incompatible
-                        ? `该实例（MC ${instance.gameVersion || "未知"} · ${instance.loader}）没有兼容版本`
-                        : `与 ${instance.id} 的 MC ${instance.gameVersion || "未知"} · ${instance.loader} 匹配`}
-                </span>
-              </span>
-            </li>
-
-            <li
-              className={`res-check${
-                missingCount > 0
-                  ? " is-warn"
-                  : isPack || kind !== "mod" || !instance || project?.source !== "modrinth"
-                    ? " is-skip"
-                    : " is-ok"
-              }`}
-            >
-              <span className="res-check-mark">
-                {missingCount > 0 ? (
-                  <Info size={13} />
-                ) : isPack || kind !== "mod" || !instance || project?.source !== "modrinth" ? (
-                  <Info size={13} />
-                ) : (
-                  <Check size={13} />
-                )}
-              </span>
-              <span className="res-check-text">
-                <strong>前置依赖</strong>
-                <span>
-                  {isPack
-                    ? "整合包按清单自建实例，不解析前置"
-                    : kind !== "mod" || !instance
-                      ? "该类型没有依赖解析"
-                      : project?.source !== "modrinth"
-                        ? "该来源不提供依赖信息，需按项目页手动补齐"
-                        : depsLoading
-                          ? "正在解析前置模组"
-                          : deps.length === 0
-                            ? "没有前置依赖"
-                            : `可自动安装 ${pending.length} 个，已安装跳过 ${deps.length - pending.length - missingCount} 个${
-                                missingCount > 0 ? `，${missingCount} 个缺失需手动补` : ""
-                              }`}
-                </span>
-              </span>
-            </li>
-
-            <li className={`res-check${conflict ? " is-warn" : mainFile ? " is-ok" : " is-skip"}`}>
-              <span className="res-check-mark">
-                {conflict ? <Info size={13} /> : mainFile ? <Check size={13} /> : <Info size={13} />}
-              </span>
-              <span className="res-check-text">
-                <strong>同名文件</strong>
-                <span>
-                  {conflict
-                    ? `${mainFile?.fileName} 已在该实例里，安装会覆盖`
-                    : mainFile
-                      ? "目标目录没有同名文件"
-                      : "当前版本没有可下载文件"}
-                </span>
-              </span>
-            </li>
-
-            <li
-              className={`res-check${
-                spaceShort ? " is-fail" : freeBytes === null || totalBytes === 0 ? " is-skip" : " is-ok"
-              }`}
-            >
-              <span className="res-check-mark">
-                {spaceShort ? (
-                  <X size={13} />
-                ) : freeBytes === null || totalBytes === 0 ? (
-                  <Info size={13} />
-                ) : (
-                  <Check size={13} />
-                )}
-              </span>
-              <span className="res-check-text">
-                <strong>磁盘空间</strong>
-                <span>
-                  {isPack
-                    ? "整合包在新建实例后写入游戏目录，未做空间预检"
-                    : freeBytes === null
-                      ? "未检测（非 Windows 或读取失败）"
-                      : totalBytes === 0
-                        ? `剩余 ${formatBytes(freeBytes)}，当前版本没有可下载文件`
-                        : spaceShort
-                          ? `剩余 ${formatBytes(freeBytes)} 小于本次 ${formatBytes(totalBytes)}，请先清理磁盘`
-                          : `剩余 ${formatBytes(freeBytes)}，本次需要 ${formatBytes(totalBytes)}`}
-                </span>
-              </span>
-            </li>
-          </ul>
         </div>
 
         {error && (
-          <div className="res-install-error" data-modal-item>
+          <div className="res-install-error" role="alert">
             {error}
           </div>
         )}
         <div className="res-install-actions" data-modal-item>
-          <button
-            type="button"
-            className="btn outline"
-            onClick={() => {
-              if (starting) return;
-              onClose();
-            }}
-          >
+          <div className="res-install-total" role="status">
+            {checksBlocked ? (
+              <span className="res-install-blocked">{incompatible ? "实例不兼容" : "磁盘空间不足"}</span>
+            ) : resolving ? (
+              "正在计算下载量…"
+            ) : mainFile?.url ? (
+              <>
+                {isPack ? "整合包大小" : `${1 + pending.length} 个文件`}
+                <strong>{totalBytes > 0 ? formatBytes(totalBytes) : "大小未知"}</strong>
+              </>
+            ) : null}
+          </div>
+          <button type="button" className="btn outline" disabled={starting} onClick={onClose}>
             取消
           </button>
           <button
@@ -640,13 +661,8 @@ export function ResourceInstallDialog({
             disabled={blocked}
             onClick={() => void handleInstall()}
           >
-            {starting
-              ? isPack
-                ? "正在开始安装"
-                : "正在加入下载队列"
-              : isPack
-                ? "安装整合包"
-                : "安装"}
+            <Download size={15} aria-hidden="true" />
+            {starting ? startingLabel : installLabel}
           </button>
         </div>
       </div>

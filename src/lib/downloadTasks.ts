@@ -180,7 +180,7 @@ function errorText(error: unknown) {
   return "操作失败";
 }
 
-function isTerminal(status: DownloadTaskStatus) {
+export function isTerminal(status: DownloadTaskStatus) {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
@@ -703,7 +703,8 @@ function buildSteps(task: DownloadTask, labels: { id: string; label: string }[])
     else if (index === currentIndex) status = failed ? "failed" : "active";
     if (task.status === "queued") status = index === 0 ? "active" : "pending";
     const step: TaskStep = { ...entry, status };
-    if (status === "active" && task.progress > 0) step.percent = task.progress;
+    // 字节总量未知时 task.progress 可能来自文件数估算，不把它当作下载百分比展示。
+    if (status === "active" && task.totalBytes > 0 && task.progress > 0) step.percent = task.progress;
     return step;
   });
 }

@@ -20,7 +20,6 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sun,
-  Trash2,
 } from "lucide-react";
 import { BackLink } from "../components/BackLink";
 import { DownloadTasks } from "../components/DownloadTasks";
@@ -40,11 +39,9 @@ import type { DownloadKind } from "../data";
 import { categoryZh, projectZh } from "../lib/resource-zh";
 import { isAprilFoolsVersionId, type VersionGroup } from "../lib/version-block";
 import {
-  clearFinishedTasks,
   ensureDownloadCenterStarted,
   failDownloadTask,
   registerDownloadTask,
-  useDownloadTasks,
   type DownloadGroupKey,
 } from "../lib/downloadTasks";
 import {
@@ -86,23 +83,34 @@ const LOADER_DISPLAY: Record<string, string> = {
   liteloader: "LiteLoader",
 };
 
-const NAV: {
-  title?: string;
-  items: { value: DownloadKind | "tasks"; label: string; Icon: typeof Box }[];
-}[] = [
-  { items: [{ value: "tasks", label: "下载任务", Icon: ListChecks }] },
-  { items: [{ value: "game", label: "原版游戏", Icon: Box }] },
-  {
-    title: "社区资源",
-    items: [
-      { value: "mod", label: "Mod", Icon: Puzzle },
-      { value: "modpack", label: "整合包", Icon: Package },
-      { value: "datapack", label: "数据包", Icon: Database },
-      { value: "resourcepack", label: "资源包", Icon: Palette },
-      { value: "shader", label: "光影包", Icon: Sun },
-    ],
-  },
+const KIND_LABEL: Record<DownloadKind, string> = {
+  game: "原版游戏",
+  mod: "Mod",
+  modpack: "整合包",
+  datapack: "数据包",
+  resourcepack: "资源包",
+  shader: "光影包",
+};
+
+const RESOURCE_KINDS: { value: DownloadKind; label: string; Icon: typeof Box }[] = [
+  { value: "mod", label: "Mod", Icon: Puzzle },
+  { value: "modpack", label: "整合包", Icon: Package },
+  { value: "datapack", label: "数据包", Icon: Database },
+  { value: "resourcepack", label: "资源包", Icon: Palette },
+  { value: "shader", label: "光影包", Icon: Sun },
 ];
+
+type DownloadView = "tasks" | DownloadKind;
+
+function downloadViewFromHash(): DownloadView {
+  const [, view] = window.location.hash.replace(/^#\/?/, "").split("/");
+  if (view === "game") return view;
+  return RESOURCE_KINDS.find(({ value }) => value === view)?.value ?? "tasks";
+}
+
+function openDownloadView(view: DownloadView) {
+  window.location.hash = view === "tasks" ? "download" : `download/${view}`;
+}
 
 /// 任务队列只带版本号与实例名，类别与游戏版本在发起下载时登记。
 const KIND_GROUP: Record<DownloadKind, DownloadGroupKey> = {
@@ -236,6 +244,10 @@ function errorText(error: unknown) {
   return "操作失败";
 }
 
+function prefersReducedMotion() {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 function plainText(markdown: string) {
   // CurseForge 的描述是 HTML。手写实体表会被 &#10;、&amp;gt; 这类双重转义绕过，
   // 交给 DOMParser 解实体并剥标签，再按 markdown 规则收尾。
@@ -295,13 +307,13 @@ function SkeletonFrame({ label, className, children }: SkeletonFrameProps) {
   useLayoutEffect(() => {
     const root = frameRef.current;
     if (!root) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (prefersReducedMotion()) return;
 
     const blocks = root.querySelectorAll(".dl-skel");
     const tween = gsap.fromTo(
       blocks,
       { opacity: 0.5 },
-      { opacity: 1, duration: 0.78, ease: "sine.inOut", repeat: -1, yoyo: true, stagger: 0.04 }
+      { opacity: 1, duration: 0.5, ease: "power2.inOut", repeat: -1, yoyo: true, stagger: 0.04 }
     );
 
     return () => {
@@ -357,6 +369,22 @@ function ProjectDetailSkeleton() {
   );
 }
 
+/// 社区资源图标：加载失败或链接被上游移除时退回分类首字母，避免出现破图。
+function ResourceMark({ kind, iconUrl, title }: { kind: string; iconUrl?: string; title: string }) {
+  const [failed, setFailed] = useState<string | null>(null);
+  const url = iconUrl?.trim();
+  const showImage = Boolean(url) && failed !== url;
+  return (
+    <span className={`dl-mark ${kind}`}>
+      {showImage && url ? (
+        <img src={url} alt="" loading="lazy" decoding="async" onError={() => setFailed(url)} />
+      ) : (
+        title.slice(0, 1).toUpperCase()
+      )}
+    </span>
+  );
+}
+
 interface DownloadPageProps {
   onToast: (message: string) => void;
   onBack: () => void;
@@ -381,14 +409,13 @@ function readFavorites(): Set<string> {
 }
 
 export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
-  const [kind, setKind] = useState<DownloadKind>("game");
-  /// 左侧导航的「下载任务」与浏览分类共用一栏，用独立开关区分。
-  const [tasksView, setTasksView] = useState(true);
+  const [view, setView] = useState(downloadViewFromHash);
+  const browsing = view !== "tasks" && view !== "game";
+  const kind: DownloadKind = browsing ? view : "mod";
   const [query, setQuery] = useState("");
   const [settings, setSettings] = useState<LauncherSettings | null>(null);
   const [manifest, setManifest] = useState<ManifestView | null>(null);
   const [installed, setInstalled] = useState<InstalledVersion[]>([]);
-  const tasks = useDownloadTasks();
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState("");
 
@@ -416,6 +443,19 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   const [zhMap, setZhMap] = useState<Record<string, ProjectZh>>({});
   const [favorites, setFavorites] = useState<Set<string>>(readFavorites);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
+  const hasFilters = Boolean(
+    category || gameVersion || loaderFilter || clientSide || serverSide || openSource || sort !== "relevance"
+  );
+
+  const resetFilters = useCallback(() => {
+    setCategory("");
+    setGameVersion("");
+    setLoaderFilter("");
+    setClientSide("");
+    setServerSide("");
+    setOpenSource(false);
+    setSort("relevance");
+  }, []);
 
   const toggleFavorite = useCallback((id: string) => {
     setFavorites((prev) => {
@@ -515,9 +555,15 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLDivElement>(null);
   const filterRef = useRef<HTMLDivElement>(null);
+  const filterButtonRef = useRef<HTMLButtonElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
   const detailSeq = useRef(0);
   const searchSeq = useRef(0);
+  const searchPending = useRef(false);
+  const resultsKeyRef = useRef("");
+  const onlyFavoritesRef = useRef(false);
+  const flyRef = useRef<{ node: HTMLSpanElement; tween: ReturnType<typeof gsap.to> } | null>(null);
+  const pulseRef = useRef<ReturnType<typeof gsap.to> | null>(null);
   const loadedPages = useRef<Set<number>>(new Set());
   const animatedIds = useRef<Set<string>>(new Set());
   const infiniteBusy = useRef(false);
@@ -646,12 +692,20 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         if (alive) setLoadError(errorText(error));
       });
 
-    void Promise.resolve().then(() => loadManifest(false));
-
     return () => {
       alive = false;
     };
-  }, [loadManifest]);
+  }, []);
+
+  const needsManifest = view !== "tasks";
+  useEffect(() => {
+    if (!needsManifest || manifest || loading || loadError) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (active) void loadManifest();
+    });
+    return () => { active = false; };
+  }, [needsManifest, manifest, loading, loadError, loadManifest]);
 
   useEffect(() => {
     if (!isDesktop()) return;
@@ -682,7 +736,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
 
   useLayoutEffect(() => {
     const root = rootRef.current;
-    if (!root || kind === "game") return;
+    if (!root) return;
 
     const fresh = Array.from(root.querySelectorAll<HTMLElement>(".download-row")).filter((row) => {
       const id = row.dataset.projectId ?? "";
@@ -691,6 +745,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
       return true;
     });
     if (!fresh.length) return;
+    if (prefersReducedMotion()) return;
 
     const ctx = gsap.context(() => {
       gsap.fromTo(
@@ -706,6 +761,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   useLayoutEffect(() => {
     const root = detailRef.current;
     if (!root || projectVersions.length === 0) return;
+    if (prefersReducedMotion()) return;
 
     const ctx = gsap.context(() => {
       gsap.fromTo(
@@ -720,7 +776,8 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
 
   useLayoutEffect(() => {
     const root = rootRef.current;
-    if (!root || kind === "game") return;
+    if (!root) return;
+    if (prefersReducedMotion()) return;
 
     const pager = root.querySelector(".dl-pager");
     const note = root.querySelector(".dl-list-note");
@@ -738,18 +795,32 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     };
   }, [kind, projectPage, projectTotal, projects.length, listMode, listAppending]);
 
+  useEffect(() => {
+    onlyFavoritesRef.current = onlyFavorites;
+  }, [onlyFavorites]);
+
   const loadProjects = useCallback(
     async (page: number, append: boolean): Promise<boolean> => {
-      if (kind === "game") return false;
-
       if (!append) loadedPages.current.clear();
       if (loadedPages.current.has(page)) return false;
       loadedPages.current.add(page);
 
       const request = ++searchSeq.current;
+      searchPending.current = false;
       if (append) setListAppending(true);
       else setProjectLoading(true);
       setProjectError("");
+      const criteria = [
+        kind,
+        query.trim(),
+        category,
+        gameVersion,
+        loaderFilter,
+        clientSide,
+        serverSide,
+        openSource ? "1" : "0",
+        sort,
+      ].join("\u0001");
 
       const filters: SearchFilters = {
         category: category || undefined,
@@ -770,12 +841,13 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         setProjectTotal(result.totalHits);
         setSearchWarnings(Array.isArray(result.warnings) ? result.warnings : []);
         setFailedProjectRequest(null);
+        if (!append) resultsKeyRef.current = criteria;
         setProjects((prev) => {
           if (!append) return result.hits ?? [];
           const seen = new Set(prev.map((project) => project.id));
           return [...prev, ...(result.hits ?? []).filter((project) => !seen.has(project.id))];
         });
-        if (!append && page === 0 && !onlyFavorites) {
+        if (!append && page === 0 && !onlyFavoritesRef.current) {
           void searchMcmodProjects(kind, query).then((extra) => {
             if (request !== searchSeq.current || extra.length === 0) return;
             setProjects((prev) => mergeMcmodHits(prev, extra));
@@ -783,11 +855,15 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         }
         return true;
       } catch (error) {
-        loadedPages.current.delete(page);
         if (request !== searchSeq.current) return false;
+        loadedPages.current.delete(page);
         setProjectError(errorText(error));
         setFailedProjectRequest({ page, append });
-        if (!append) setProjects([]);
+        // 同一筛选的刷新失败保留已加载内容；筛选条件已变化时旧列表不再代表当前条件。
+        if (!append && resultsKeyRef.current !== criteria) {
+          setProjects([]);
+          resultsKeyRef.current = "";
+        }
         return false;
       } finally {
         if (request === searchSeq.current) {
@@ -807,13 +883,16 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
       serverSide,
       openSource,
       sort,
-      onlyFavorites,
     ]
   );
 
   useEffect(() => {
-    if (kind === "game") return;
+    if (!browsing) return;
     let alive = true;
+    // 输入防抖期间旧请求仍在路上：立即作废旧序号，它的成功或失败都不能再改写列表。
+    searchSeq.current += 1;
+    searchPending.current = true;
+    infiniteBusy.current = false;
 
     const timer = window.setTimeout(() => {
       if (!alive) return;
@@ -825,21 +904,18 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [kind, query, category, gameVersion, loaderFilter, clientSide, serverSide, openSource, sort, loadProjects]);
-
-  useEffect(() => {
-    rootRef.current?.closest<HTMLElement>(".main")?.scrollTo({ top: 0 });
-  }, [kind, category, gameVersion, loaderFilter, clientSide, serverSide, openSource, sort]);
+  }, [browsing, kind, query, category, gameVersion, loaderFilter, clientSide, serverSide, openSource, sort, loadProjects]);
 
   useEffect(() => {
     animatedIds.current.clear();
   }, [kind, query, category, gameVersion, loaderFilter, clientSide, serverSide, openSource, sort]);
 
   useEffect(() => {
-    if (listMode !== "infinite" || kind === "game") return;
+    if (!browsing || listMode !== "infinite") return;
 
     const sentinel = sentinelRef.current;
     if (!sentinel) return;
+    if (searchPending.current) return;
 
     const hasMore = (projectPage + 1) * PAGE_SIZE < projectTotal;
     if (!hasMore || projectError || projectLoading || listAppending) return;
@@ -861,6 +937,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     observer.observe(sentinel);
     return () => observer.disconnect();
   }, [
+    browsing,
     listMode,
     kind,
     projects.length,
@@ -883,6 +960,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
   useLayoutEffect(() => {
     const card = filterRef.current;
     if (!card || !filtersOpen) return;
+    if (prefersReducedMotion()) return;
 
     const ctx = gsap.context(() => {
       gsap.fromTo(
@@ -900,11 +978,10 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     return () => ctx.revert();
   }, [filtersOpen]);
 
-  const loaded = kind !== "game" || manifest !== null;
-
   useLayoutEffect(() => {
     const root = rootRef.current;
-    if (!root || !loaded) return;
+    if (!root || !browsing) return;
+    if (prefersReducedMotion()) return;
 
     const ctx = gsap.context(() => {
       gsap.from(".dl-search-card", {
@@ -916,22 +993,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     }, root);
 
     return () => ctx.revert();
-  }, [loaded]);
-
-  useLayoutEffect(() => {
-    const root = rootRef.current;
-    if (!root) return;
-
-    const ctx = gsap.context(() => {
-      gsap.fromTo(
-        ".dl-nav",
-        { x: -8, opacity: 0 },
-        { x: 0, opacity: 1, duration: 0.3, ease: "power2.out" }
-      );
-    }, root);
-
-    return () => ctx.revert();
-  }, []);
+  }, [browsing]);
 
   // 社区资源的「游戏版本」筛选只列正式版，避免把快照/远古版本混进 Mod 兼容性选择。
   const versionOptions = useMemo(() => {
@@ -964,11 +1026,16 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
 
   const flyToTasks = useCallback(() => {
     const target = tasksNavRef.current;
-    if (!target) return;
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      gsap.fromTo(target, { scale: 1 }, { scale: 1.06, duration: 0.14, yoyo: true, repeat: 1 });
+    if (!target || prefersReducedMotion()) {
+      openDownloadView("tasks");
       return;
     }
+    flyRef.current?.tween.kill();
+    flyRef.current?.node.remove();
+    flyRef.current = null;
+    pulseRef.current?.kill();
+    pulseRef.current = null;
+    gsap.set(target, { clearProps: "scale" });
     const rect = target.getBoundingClientRect();
     const origin = lastPointer.current;
     const startX = (origin.x || window.innerWidth / 2) - 13;
@@ -982,16 +1049,19 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
     document.body.appendChild(node);
     gsap.set(node, { x: startX, y: startY, scale: 1, opacity: 1 });
-    gsap.to(node, {
+    const tween = gsap.to(node, {
       x: endX,
       y: endY,
       scale: 0.35,
       opacity: 0.15,
-      duration: 0.62,
+      duration: 0.5,
       ease: "power3.inOut",
       onComplete: () => {
         node.remove();
-        gsap.fromTo(
+        if (flyRef.current?.tween === tween) flyRef.current = null;
+        openDownloadView("tasks");
+        if (prefersReducedMotion()) return;
+        const pulse = gsap.fromTo(
           target,
           { scale: 1 },
           {
@@ -1003,9 +1073,22 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
             clearProps: "scale",
           },
         );
+        pulseRef.current = pulse;
       },
     });
+    flyRef.current = { node, tween };
   }, []);
+
+  useEffect(
+    () => () => {
+      flyRef.current?.tween.kill();
+      flyRef.current?.node.remove();
+      flyRef.current = null;
+      pulseRef.current?.kill();
+      pulseRef.current = null;
+    },
+    []
+  );
 
   useEffect(() => {
     const onPointerDown = (event: PointerEvent) => {
@@ -1126,7 +1209,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     if (!entry) throw new Error("整合包没有可下载文件");
     onToast("已开始安装整合包，进度见下载任务");
     closeProjectDetail();
-    setTasksView(true);
+    openDownloadView("tasks");
     downloadApi
       .installModpackUrl({
         url: entry.url,
@@ -1225,82 +1308,41 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
     }
   };
 
-  const openResourceBrowse = (next: DownloadKind = kind === "game" ? "mod" : kind) => {
-    setTasksView(false);
-    setKind(next);
-    setQuery("");
-    setProjects([]);
-    setProjectLoaded(false);
-    setProjectPage(0);
-    setProjectTotal(0);
-    setCategory("");
-    setGameVersion("");
-    setLoaderFilter("");
-  };
+  useEffect(() => {
+    const syncView = () => {
+      if (!/^#\/?download(?:\/|$)/.test(window.location.hash)) return;
+      const next = downloadViewFromHash();
+      if (next === view) return;
+      searchSeq.current += 1;
+      detailSeq.current += 1;
+      setDetailOpen(false);
+      setDownloadTarget(null);
+      setInstallTarget(null);
+      setFiltersOpen(false);
+      setView(next);
+      if (next === "tasks" || next === "game") return;
+      searchPending.current = true;
+      resultsKeyRef.current = "";
+      infiniteBusy.current = false;
+      setQuery("");
+      setProjects([]);
+      setProjectLoaded(false);
+      setProjectPage(0);
+      setProjectTotal(0);
+      setProjectError("");
+      setFailedProjectRequest(null);
+      setSearchWarnings([]);
+      setListAppending(false);
+      setOnlyFavorites(false);
+      resetFilters();
+    };
+    window.addEventListener("hashchange", syncView);
+    return () => window.removeEventListener("hashchange", syncView);
+  }, [view, resetFilters]);
 
-  if (tasksView) {
-    return (
-      <div className="page dl-page dl-tasks-page" ref={rootRef}>
-        <header className="page-head">
-          <div>
-            <h1 className="page-title">下载中心</h1>
-            <p className="page-sub">{tasks.length} 个任务</p>
-          </div>
-          <div className="head-actions">
-            <button
-              type="button"
-              className="btn outline"
-              onClick={() => {
-                setTasksView(false);
-                setKind("game");
-              }}
-            >
-              <Download size={15} />
-              下载版本
-            </button>
-            <button type="button" className="btn outline" onClick={() => openResourceBrowse()}>
-              <Package size={15} />
-              社区资源
-            </button>
-            <button type="button" className="btn outline" onClick={() => void clearFinishedTasks()}>
-              <Trash2 size={15} />
-              清除已完成/失败
-            </button>
-          </div>
-        </header>
-        <DownloadTasks
-          onBrowse={() => {
-            setTasksView(false);
-            setKind("game");
-          }}
-        />
-      </div>
-    );
-  }
-
-  if (kind === "game") {
-    return (
-      <div className="page dl-page dlv-page" ref={rootRef}>
-        <GameDownloadFlow
-          manifest={manifest}
-          loadingManifest={loading}
-          manifestError={loadError}
-          onReloadManifest={() => {
-            void loadManifest(true);
-            refreshInstalled();
-          }}
-          installed={installed}
-          settings={settings}
-          desktop={desktop}
-          onBack={() => setTasksView(true)}
-          onOpenTasks={() => setTasksView(true)}
-          onBrowseResources={() => openResourceBrowse("mod")}
-          taskCount={tasks.length}
-          onToast={onToast}
-        />
-      </div>
-    );
-  }
+  useLayoutEffect(() => {
+    rootRef.current?.closest(".main")?.scrollTo({ top: 0 });
+  }, [view]);
 
   return (
     <div className="page dl-page" ref={rootRef}>
@@ -1308,79 +1350,125 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         <div>
           <BackLink onBack={onBack} />
           <h1 className="page-title">下载中心</h1>
-          <p className="page-sub">浏览并安装游戏版本、Mod、整合包与社区资源</p>
-        </div>
-        <div className="head-actions">
-          <button
-            type="button"
-            className="btn outline"
-            onClick={() => {
-              void loadProjects(0, false).then((loaded) => {
-                if (loaded) setProjectPage(0);
-              });
-            }}
-            disabled={!desktop || loading || projectLoading}
-          >
-            <RefreshCw size={15} className={loading || projectLoading ? "spin" : undefined} />
-            刷新
-          </button>
         </div>
       </header>
 
       <div className="dl-layout">
-        <nav className="dl-nav" aria-label="下载分类">
-          {NAV.map((section, index) => (
-            <div className="dl-nav-group" key={section.title ?? `section-${index}`}>
-              {section.title && <div className="dl-nav-title">{section.title}</div>}
-              {section.items.map(({ value, label, Icon }) => {
-                const active = value === "tasks" ? tasksView : !tasksView && kind === value;
-                return (
-                  <button
-                    key={value}
-                    ref={value === "tasks" ? tasksNavRef : undefined}
-                    type="button"
-                    className={`dl-nav-item${active ? " on" : ""}`}
-                    aria-current={active ? "page" : undefined}
-                    onClick={() => {
-                      if (value === "tasks") {
-                        setTasksView(true);
-                        return;
-                      }
-                      setTasksView(false);
-                      setKind(value);
-                      setQuery("");
-                      setProjects([]);
-                      setProjectLoaded(false);
-                      setProjectPage(0);
-                      setProjectTotal(0);
-                      setCategory("");
-                      setGameVersion("");
-                      setLoaderFilter("");
-                    }}
-                  >
-                    <Icon size={15} strokeWidth={1.7} />
-                    {label}
-                  </button>
-                );
-              })}
-            </div>
-          ))}
+        <nav className="dl-nav" aria-label="下载导航">
+          <div className="dl-nav-group">
+            <button
+              ref={tasksNavRef}
+              type="button"
+              className={`dl-nav-item${view === "tasks" ? " on" : ""}`}
+              aria-current={view === "tasks" ? "page" : undefined}
+              onClick={() => openDownloadView("tasks")}
+            >
+              <ListChecks size={15} strokeWidth={1.7} />
+              下载任务
+            </button>
+            <button
+              type="button"
+              className={`dl-nav-item${view === "game" ? " on" : ""}`}
+              aria-current={view === "game" ? "page" : undefined}
+              onClick={() => openDownloadView("game")}
+            >
+              <Box size={15} strokeWidth={1.7} />
+              原版游戏
+            </button>
+          </div>
+          <div className="dl-nav-group">
+            <div className="dl-nav-title">社区资源</div>
+            {RESOURCE_KINDS.map(({ value, label, Icon }) => {
+              const active = view === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  className={`dl-nav-item${active ? " on" : ""}`}
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => openDownloadView(value)}
+                >
+                  <Icon size={15} strokeWidth={1.7} />
+                  {label}
+                </button>
+              );
+            })}
+          </div>
         </nav>
 
         <div className="dl-body">
-            <div className="dl-search-card" ref={filterRef}>
+          {view === "tasks" ? (
+            <DownloadTasks onBrowse={() => openDownloadView("game")} />
+          ) : view === "game" ? (
+            <section className="dl-section dl-section-game" aria-label="原版游戏下载">
+              <GameDownloadFlow
+                embedded
+                manifest={manifest}
+                loadingManifest={loading}
+                manifestError={loadError}
+                onReloadManifest={() => {
+                  void loadManifest(true);
+                  refreshInstalled();
+                }}
+                installed={installed}
+                settings={settings}
+                desktop={desktop}
+                onBack={() => openDownloadView("tasks")}
+                onOpenTasks={() => openDownloadView("tasks")}
+                onToast={onToast}
+              />
+            </section>
+          ) : (
+            <section
+              className="dl-section dl-section-resources"
+              aria-labelledby="dl-section-resources-title"
+            >
+            <div className="dl-section-head">
+              <div>
+                <h2 className="dl-section-title" id="dl-section-resources-title">
+                  {KIND_LABEL[kind]}
+                </h2>
+              </div>
+              <div className="head-actions">
+                <button
+                  type="button"
+                  className="btn outline"
+                  onClick={() => {
+                    void loadProjects(0, false).then((loaded) => {
+                      if (loaded) setProjectPage(0);
+                    });
+                  }}
+                  disabled={!desktop || projectLoading}
+                >
+                  <RefreshCw size={15} className={projectLoading ? "spin" : undefined} />
+                  刷新资源
+                </button>
+              </div>
+            </div>
+            <div
+              className="dl-search-card"
+              ref={filterRef}
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || event.defaultPrevented || !filtersOpen) return;
+                event.stopPropagation();
+                setFiltersOpen(false);
+                filterButtonRef.current?.focus();
+              }}
+            >
               <div className="dl-search-row">
                 <SearchField
                   className="dl-search-input"
-                  placeholder="搜索资源、关键词（支持中文）"
+                  placeholder={`搜索${KIND_LABEL[kind]}`}
                   value={query}
                   onChange={setQuery}
                 />
                 <button
                   type="button"
-                  className={`dl-search-btn${filtersOpen ? " on" : ""}`}
+                  ref={filterButtonRef}
+                  className={`dl-search-btn${filtersOpen || hasFilters ? " on" : ""}`}
                   aria-expanded={filtersOpen}
-                  aria-label="展开筛选"
+                  aria-label={filtersOpen ? "收起筛选" : "展开筛选"}
+                  title={hasFilters ? "已应用筛选" : "筛选与排序"}
                   onClick={() => setFiltersOpen((value) => !value)}
                 >
                   <SlidersHorizontal size={16} />
@@ -1407,6 +1495,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                           key={item.value || "all"}
                           type="button"
                           className={`dl-chip${category === item.value ? " on" : ""}`}
+                          aria-pressed={category === item.value}
                           onClick={() => setCategory(item.value)}
                         >
                           {item.label}
@@ -1487,19 +1576,15 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                     <button
                       type="button"
                       className="btn plain"
-                      onClick={() => {
-                        setCategory("");
-                        setGameVersion("");
-                        setLoaderFilter("");
-                        setClientSide("");
-                        setServerSide("");
-                        setOpenSource(false);
-                        setSort("relevance");
-                      }}
+                      disabled={!hasFilters}
+                      onClick={resetFilters}
                     >
                       重置筛选
                     </button>
-                    <button type="button" className="btn outline" onClick={() => setFiltersOpen(false)}>
+                    <button type="button" className="btn outline" onClick={() => {
+                      setFiltersOpen(false);
+                      filterButtonRef.current?.focus();
+                    }}>
                       收起
                     </button>
                   </div>
@@ -1534,13 +1619,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                         }
                       }}
                     >
-                    <span className={`dl-mark ${kind}`}>
-                      {project.iconUrl ? (
-                        <img src={project.iconUrl} alt="" loading="lazy" />
-                      ) : (
-                        project.title.slice(0, 1).toUpperCase()
-                      )}
-                    </span>
+                    <ResourceMark kind={kind} iconUrl={project.iconUrl} title={project.title} />
 
                     <div className="dl-card-main">
                       <div className="dl-card-title">
@@ -1658,14 +1737,24 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                 />
               )}
               {!projectLoading && !projectError && projectLoaded && shownProjects.length === 0 && (
-                onlyFavorites ? (
+                <div className="dlv-empty-state">
                   <EmptyState
-                    label="收藏夹里还没有资源"
-                    hint="点击资源行右侧的爱心即可收藏"
+                    label={onlyFavorites ? "当前结果中没有收藏的资源" : KIND_EMPTY[kind]}
+                    hint={onlyFavorites ? "点击资源旁的爱心即可收藏" : "试试其他关键词或放宽筛选条件"}
                   />
-                ) : (
-                  <EmptyState label={KIND_EMPTY[kind]} hint="试试其他关键词或放宽筛选条件" />
-                )
+                  {onlyFavorites ? (
+                    <button type="button" className="btn outline" onClick={() => setOnlyFavorites(false)}>
+                      显示全部结果
+                    </button>
+                  ) : (query || hasFilters) && (
+                    <button type="button" className="btn outline" onClick={() => {
+                      setQuery("");
+                      resetFilters();
+                    }}>
+                      清除筛选
+                    </button>
+                  )}
+                </div>
               )}
 
               {!onlyFavorites && projects.length > 0 && listMode === "infinite" && (
@@ -1737,6 +1826,8 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
                 </div>
               )}
             </div>
+            </section>
+          )}
         </div>
       </div>
 
@@ -1749,13 +1840,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
         {detailProject && (
           <div className="project-detail" ref={detailRef}>
             <div className="project-head">
-              <span className={`dl-mark ${kind}`}>
-                {detailProject.iconUrl ? (
-                  <img src={detailProject.iconUrl} alt="" />
-                ) : (
-                  detailProject.title.slice(0, 1).toUpperCase()
-                )}
-              </span>
+              <ResourceMark kind={kind} iconUrl={detailProject.iconUrl} title={detailProject.title} />
               <div className="project-head-main">
                 <div className="project-title">
                   {detailZh ? detailZh.zh : detailProject.title}
@@ -1803,7 +1888,14 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
             )}
 
             {projectDetailLoading && <ProjectDetailSkeleton />}
-            {projectDetailError && <ErrorState message={projectDetailError} />}
+            {projectDetailError && (
+              <ErrorState
+                message={projectDetailError}
+                onRetry={() => {
+                  if (detailProject) void openProjectDetail(detailProject);
+                }}
+              />
+            )}
 
             {projectInfo?.body && (
               <div className="project-body">{translatedBody || detailBody}</div>
@@ -1919,13 +2011,7 @@ export function DownloadPage({ onToast, onBack }: DownloadPageProps) {
             {downloadTarget && (
               <div className="download-target download-target-inline">
                 <div className="download-target-file">
-                  <span className={`dl-mark ${kind}`}>
-                    {downloadTarget.iconUrl ? (
-                      <img src={downloadTarget.iconUrl} alt="" />
-                    ) : (
-                      downloadTarget.title.slice(0, 1).toUpperCase()
-                    )}
-                  </span>
+                  <ResourceMark kind={kind} iconUrl={downloadTarget.iconUrl} title={downloadTarget.title} />
                   <div className="download-target-file-main">
                     <strong>{zhOf(downloadTarget)?.zh ?? downloadTarget.title}</strong>
                     <span>

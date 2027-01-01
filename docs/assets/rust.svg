@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="66" height="28" viewBox="0 0 66 28" role="img" aria-label="Rust">
+  <rect width="66" height="28" rx="7" fill="#152d40"/>
+  <g transform="translate(7 6) scale(.6667)" color="#ffac80" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><circle cx="12" cy="12" r="8.4"/><path d="M12 1v2m0 18v2M1 12h2m18 0h2M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2M9 17V8h4a2.5 2.5 0 0 1 0 5H9m4 0 3 4"/></g>
+  <text x="30" y="18.5" textLength="26" lengthAdjust="spacingAndGlyphs" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" fill="#f4fbff">Rust</text>
+</svg>

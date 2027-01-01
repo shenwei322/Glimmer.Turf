@@ -30,7 +30,7 @@ import {
 } from "../lib/launcherUpdate";
 
 const PROJECT_OWNER = "shenwei322";
-const REPO_URL = `https://github.com/${PROJECT_OWNER}/turf-launcher-web`;
+const REPO_URL = `https://github.com/${PROJECT_OWNER}/Glimmer.Turf`;
 const ISSUE_URL = `${REPO_URL}/issues`;
 const CONTRIBUTORS = [
   { login: PROJECT_OWNER, contribution: "前端界面与 Rust 核心开发" },

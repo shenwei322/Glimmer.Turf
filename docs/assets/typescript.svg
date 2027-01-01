@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="114" height="28" viewBox="0 0 114 28" role="img" aria-label="TypeScript 6">
+  <rect width="114" height="28" rx="7" fill="#152d40"/>
+  <g transform="translate(7 6) scale(.6667)" color="#84bbff" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><rect x="1" y="1" width="22" height="22" rx="3" fill="currentColor" stroke="none"/><path stroke="#122437" d="M4 10h7m-3.5 0v9m12-8c-4-3-8 1-4 3s4 2 4 3c0 2-3 3-6 1"/></g>
+  <text x="30" y="18.5" textLength="73" lengthAdjust="spacingAndGlyphs" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" fill="#f4fbff">TypeScript 6</text>
+</svg>

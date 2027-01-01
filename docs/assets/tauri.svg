@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="79" height="28" viewBox="0 0 79 28" role="img" aria-label="Tauri 2">
+  <rect width="79" height="28" rx="7" fill="#152d40"/>
+  <g transform="translate(7 6) scale(.6667)" color="#46d9ef" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M4 10a7 7 0 1 0 10 1"/><circle cx="9" cy="15" r="1.1"/><path stroke="#fec451" d="M20 14A7 7 0 1 0 10 13"/><circle stroke="#fec451" cx="15" cy="9" r="1.1"/></g>
+  <text x="30" y="18.5" textLength="39" lengthAdjust="spacingAndGlyphs" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" fill="#f4fbff">Tauri 2</text>
+</svg>

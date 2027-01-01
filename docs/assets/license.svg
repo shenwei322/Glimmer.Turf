@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="115" height="28" viewBox="0 0 115 28" role="img" aria-label="GPL-3.0-only">
+  <rect width="115" height="28" rx="7" fill="#152d40"/>
+  <g transform="translate(7 6) scale(.6667)" color="#f9cb77" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path d="M12 2c3 2 6 3 9 3v6c0 5-4 9-9 11-5-2-9-6-9-11V5c3 0 6-1 9-3z"/><path d="m8 12 3 3 5-6"/></g>
+  <text x="30" y="18.5" textLength="77" lengthAdjust="spacingAndGlyphs" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" fill="#f4fbff">GPL-3.0-only</text>
+</svg>

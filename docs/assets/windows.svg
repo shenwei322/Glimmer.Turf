@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="94" height="28" viewBox="0 0 94 28" role="img" aria-label="Windows">
+  <rect width="94" height="28" rx="7" fill="#152d40"/>
+  <g transform="translate(7 6) scale(.6667)" color="#71c7ff" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2"><path stroke="none" fill="currentColor" d="M2 5l9-1v7H2zm10-1.2L22 2v9H12zM2 12h9v8l-9-1zm10 0h10v10l-10-1.8z"/></g>
+  <text x="30" y="18.5" textLength="55" lengthAdjust="spacingAndGlyphs" font-family="Segoe UI,Arial,sans-serif" font-size="13" font-weight="600" fill="#f4fbff">Windows</text>
+</svg>

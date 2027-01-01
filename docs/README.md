@@ -1,6 +1,6 @@
 # 文档索引
 
-最后更新：2026-12-22
+最后更新：2026-12-25
 
 ## 规则
 
@@ -45,6 +45,9 @@
 - [ADR-051：统一版本下载与加载器安装流水线](decisions/ADR-051-统一版本下载与加载器安装流水线.md) — 加载器安装登记为后台下载任务，缺少原版时同任务补全；Fabric/Quilt 自动安装前置，加载器 Meta、安装器与库支持镜像兜底，Forge/NeoForge processors 补依赖下载与实际输出校验
 - [ADR-052：Rust 内核生态补齐与正确性加固](decisions/ADR-052-Rust内核生态补齐与正确性加固.md) — 修正离线 UUID 为 MD5 规则；新增 options.txt/servers.dat 读写与 LAN 发现；OptiFine/LiteLoader 安装器、识别与下载中心入口；补现代 OptiFine 内嵌 launchwrapper-of、加载器实例 natives 与旧版 LaunchWrapper 的 Java 8 启动前检查；不引入 .NET 双运行时
 - [ADR-053：移植 Qomicex 下载流程与下载中心布局](decisions/ADR-053-Qomicex下载流程与下载中心布局.md) — 持久任务库与分组/折叠/步骤/速度曲线/重试操作；默认任务中心页；两步式下载新版本与配置安装页；愚人节版本判定修正；保留既有后端下载与资源安装行为
+- [ADR-054：下载中心单页聚合](decisions/ADR-054-下载中心单页聚合.md) — 已由 ADR-055 取代
+- [ADR-055：下载中心独立子页](decisions/ADR-055-下载中心独立子页.md) — 任务、原版游戏与各资源分类通过二级 hash 切换
+- [ADR-056：微软登录应用配置与设备授权](decisions/ADR-056-微软登录应用配置与设备授权.md) — 使用自有公开应用 ID，桌面端管理设备授权、取消与游戏令牌刷新
 
 ## 结构与约定
 

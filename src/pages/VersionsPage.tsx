@@ -1,13 +1,21 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+} from "react";
 import { createPortal } from "react-dom";
 import gsap from "gsap";
 import {
   Archive,
   ArrowLeft,
-  ArrowUpDown,
   Box,
   Check,
   ChevronRight,
+  ClipboardCopy,
   Copy,
   Database,
   Download,
@@ -15,6 +23,7 @@ import {
   FileText,
   FolderOpen,
   Globe2,
+  House,
   Image,
   Info,
   Layers,
@@ -28,6 +37,7 @@ import {
   Search,
   Settings2,
   Trash2,
+  TriangleAlert,
   Zap,
 } from "lucide-react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -41,9 +51,24 @@ import { watchProgress } from "../lib/download";
 import { BackLink } from "../components/BackLink";
 import { useConfirm } from "../lib/confirm";
 import { EmptyState } from "../components/EmptyState";
+import { ErrorState } from "../components/ErrorState";
 import { InstanceIcon } from "../components/InstanceIcon";
+import { LoadingState } from "../components/LoadingState";
 import { SearchField } from "../components/SearchField";
+import { Select } from "../components/Select";
 import { Toggle } from "../components/Toggle";
+import {
+  HOME_VERSION_EVENT,
+  homeKey,
+  readHomeVersion,
+  writeHomeVersion,
+} from "../lib/homeSelection";
+import {
+  diagnoseLaunchFailure,
+  redactSensitiveText,
+  type FailureAction,
+  type LaunchDiagnosis,
+} from "../lib/launchDiagnosis";
 import {
   downloadApi,
   formatBytes,
@@ -98,6 +123,39 @@ const EMPTY: InstanceResources = {
 };
 
 type SortBy = "recent" | "name" | "name-desc";
+
+interface LaunchFailure {
+  versionId: string;
+  loader: Loader;
+  name: string;
+  message: string;
+  log: string[];
+  diagnosis: LaunchDiagnosis;
+}
+
+const FAILURE_ACTION_LABEL: Record<Exclude<FailureAction, "retry" | "logs">, string> = {
+  java: "打开 Java 设置",
+  account: "管理账户",
+  download: "前往下载中心",
+  "instance-settings": "调整实例设置",
+};
+
+function prefersReducedMotion() {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+/// 旧后端没有 loaderVersion 字段；缺失、null 或空白都只显示加载器名称。
+function loaderText(entry: InstalledVersion) {
+  const version = (entry.loaderVersion ?? "").trim();
+  return version ? `${entry.loader} ${version}` : entry.loader;
+}
+
+function loaderFilterLabel(entry: InstalledVersion) {
+  return entry.loader.toLowerCase() === "vanilla" ? "原版" : entry.loader;
+}
 
 const SORT_LABEL: Record<SortBy, string> = {
   recent: "最近修改",
@@ -213,7 +271,7 @@ interface VersionsPageProps {
   onToast: (message: string) => void;
   onLaunched: (versionId: string, loader: Loader, status: GameStatus) => void;
   onBack: () => void;
-  onNavigate: (page: PageId) => void;
+  onNavigate: (page: PageId, hash?: string) => void;
   running?: RunningGame[];
   droppedPack?: string | null;
   onDropConsumed?: () => void;
@@ -264,16 +322,25 @@ export function VersionsPage({
   const [configBusy, setConfigBusy] = useState(false);
   const configSeq = useRef(0);
   const [resources, setResources] = useState<InstanceResources>(EMPTY);
+  const [resourceNonce, setResourceNonce] = useState(0);
   const [analysis, setAnalysis] = useState<LogAnalysis | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [checking, setChecking] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const [launchCommitted, setLaunchCommitted] = useState(false);
+  const [launchTarget, setLaunchTarget] = useState<{
+    versionId: string;
+    loader: Loader;
+    name: string;
+  } | null>(null);
+  const [failure, setFailure] = useState<LaunchFailure | null>(null);
   const [stage, setStage] = useState<GameStage | null>(null);
   const [launchStep, setLaunchStep] = useState(0);
-  const [javaIssue, setJavaIssue] = useState<(LaunchJavaIssue & { loader: Loader }) | null>(
-    null
-  );
+  const [javaIssue, setJavaIssue] = useState<
+    (LaunchJavaIssue & { loader: Loader; name?: string }) | null
+  >(null);
   const [logName, setLogName] = useState(() => {
     const target = readHash().instance;
     // 运行中的 latest.log 会被游戏进程占用，从运行页跳来时默认看启动器捕获的完整输出。
@@ -298,34 +365,62 @@ export function VersionsPage({
   const [nameValue, setNameValue] = useState("");
   const [nameBusy, setNameBusy] = useState(false);
   const [nameError, setNameError] = useState("");
+  /// 首页当前实例存储的是 `id:Loader`；由已安装列表推导，键缺失或失效时回落到列表首个，与首页一致。
+  const [homeValue, setHomeValue] = useState(() => readHomeVersion());
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const logViewRef = useRef<HTMLDivElement>(null);
   const vtabsRef = useRef<HTMLElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const menuTriggerRef = useRef<HTMLElement | null>(null);
   const resourceSeq = useRef(0);
+  const listSeq = useRef(0);
   const activeInstanceRef = useRef("");
   const pendingInstance = useRef(readHash().instance);
-  const listFirstRun = useRef(true);
+  const listIntroDone = useRef(false);
+  const detailIntroDone = useRef(false);
+  const rowsSeen = useRef<Set<string>>(new Set());
+  const contentAnimKey = useRef("");
+  const indicatorState = useRef<{ element: HTMLElement | null; top: number }>({
+    element: null,
+    top: 0,
+  });
   const logsCopiedTimer = useRef<number | null>(null);
+  const copiedTimer = useRef<number | null>(null);
+  const launchAbort = useRef(false);
+  const launchCommittedRef = useRef(false);
+  const launchSeq = useRef(0);
+  const launchRunning = useRef(false);
   const { confirm, dialog: confirmDialog } = useConfirm();
 
   const current = installed.find((entry) => entry.id === selected) ?? installed[0];
   const currentId = current?.id ?? "";
   const loader = current ? toLoader(current.loader) : "Vanilla";
   const runningIds = new Set(running.map((game) => game.versionId));
+  const homeEntry =
+    installed.find((entry) => homeKey(entry.id, toLoader(entry.loader)) === homeValue) ??
+    installed[0];
+  const homeId = homeEntry?.id ?? "";
+  const isHomeEntry = (entry: InstalledVersion) =>
+    Boolean(homeEntry && entry.id === homeEntry.id);
+  const loaderCounts = new Map<string, number>();
+  for (const entry of installed) {
+    const label = loaderFilterLabel(entry);
+    loaderCounts.set(label, (loaderCounts.get(label) ?? 0) + 1);
+  }
+  const activeLoader = loaderCounts.has(loaderFilter) ? loaderFilter : "all";
+  const keyword = query.trim().toLowerCase();
   const filtered = installed
     .filter((entry) => {
-      const keyword = query.trim().toLowerCase();
       const byKeyword =
         !keyword ||
         entry.id.toLowerCase().includes(keyword) ||
-        entry.loader.toLowerCase().includes(keyword);
-      const byLoader =
-        loaderFilter === "all" ||
-        (loaderFilter === "vanilla"
-          ? entry.loader === "原版" || entry.loader.toLowerCase() === "vanilla"
-          : entry.loader.toLowerCase() === loaderFilter);
-      return byKeyword && byLoader;
+        entry.loader.toLowerCase().includes(keyword) ||
+        loaderFilterLabel(entry).includes(keyword) ||
+        entry.gameVersion.toLowerCase().includes(keyword) ||
+        (entry.loaderVersion ?? "").toLowerCase().includes(keyword);
+      return byKeyword && (activeLoader === "all" || loaderFilterLabel(entry) === activeLoader);
     })
     .sort((left, right) => {
       if (sortBy === "name") return left.id.localeCompare(right.id, "zh-CN");
@@ -335,9 +430,12 @@ export function VersionsPage({
 
   const refresh = useCallback(async () => {
     if (!isDesktop()) return;
+    const request = ++listSeq.current;
     setLoading(true);
+    setLoadError("");
     try {
       const list = await downloadApi.listInstalled();
+      if (request !== listSeq.current) return;
       setInstalled(list);
       const wanted = pendingInstance.current;
       pendingInstance.current = "";
@@ -348,9 +446,11 @@ export function VersionsPage({
       // 从运行页「日志」跳来时 hash 带实例 id：首次加载到该实例后直接进入详情页对应标签。
       if (wanted && list.some((entry) => entry.id === wanted)) setView("detail");
     } catch (error) {
+      if (request !== listSeq.current) return;
+      setLoadError(errorText(error));
       onToast(errorText(error));
     } finally {
-      setLoading(false);
+      if (request === listSeq.current) setLoading(false);
     }
   }, [onToast]);
 
@@ -358,6 +458,12 @@ export function VersionsPage({
     const timer = window.setTimeout(() => void refresh(), 0);
     return () => window.clearTimeout(timer);
   }, [refresh]);
+
+  useEffect(() => {
+    const syncHome = () => setHomeValue(readHomeVersion());
+    window.addEventListener(HOME_VERSION_EVENT, syncHome);
+    return () => window.removeEventListener(HOME_VERSION_EVENT, syncHome);
+  }, []);
 
   useEffect(() => {
     if (!isDesktop()) return;
@@ -448,9 +554,13 @@ export function VersionsPage({
   }, [currentId, tab, onToast]);
 
   useEffect(() => {
+    if (view !== "detail") return;
     const timer = window.setTimeout(() => void refreshResources(), 0);
-    return () => window.clearTimeout(timer);
-  }, [refreshResources]);
+    return () => {
+      window.clearTimeout(timer);
+      resourceSeq.current += 1;
+    };
+  }, [refreshResources, resourceNonce, view]);
 
   useEffect(() => {
     const sync = () => {
@@ -464,6 +574,11 @@ export function VersionsPage({
   const goTab = (next: Tab) => {
     setTab(next);
     writeTabHash(next);
+    if (next === "logs" && tab !== "logs") {
+      const active = runningIds.has(currentId);
+      setLogName(active ? "turf-launcher.log" : "latest.log");
+      if (!active) setResources((previous) => ({ ...previous, logs: [] }));
+    }
   };
 
   const toggle = async (file: ResourceFile, enabled: boolean) => {
@@ -497,40 +612,75 @@ export function VersionsPage({
     downloadApi.openPath(path).catch((error) => onToast(errorText(error)));
   };
 
-  /// 启动流程：弹窗展示后端阶段，进程创建后直接进入运行页。
-  const runLaunch = async (versionId: string, model: Loader) => {
-    if (!versionId || launching) return;
-    const startedAt = Date.now();
+  /// 启动流程：startGame 发起后进程可能已经创建，不再允许取消；失败保留原始错误、尾日志与可执行入口。
+  const runLaunch = async (versionId: string, model: Loader, displayName?: string) => {
+    if (!versionId || launchRunning.current) return;
+    if (!isDesktop()) {
+      onToast("启动游戏需在桌面窗口中运行");
+      return;
+    }
+    const seq = ++launchSeq.current;
+    const name = displayName || versionId;
+    launchRunning.current = true;
+    launchAbort.current = false;
+    launchCommittedRef.current = false;
     setLaunching(true);
+    setLaunchCommitted(false);
+    setLaunchTarget({ versionId, loader: model, name });
+    setFailure(null);
     setStage(null);
     setLaunchStep(0);
 
     try {
+      // 调用即代表启动请求已交给后端，此后取消不能保证进程不被创建，所以先提交再等待。
+      launchCommittedRef.current = true;
+      setLaunchCommitted(true);
       const status = await downloadApi.startGame(versionId);
-      setStage({ versionId, stage: "ready", label: "游戏已启动", progress: 100, error: "" });
-      setLaunchStep(8);
-      const wait = Math.max(0, 1500 - (Date.now() - startedAt));
-      if (wait > 0) await new Promise((resolve) => window.setTimeout(resolve, wait));
+      if (launchAbort.current || seq !== launchSeq.current) return;
+      launchRunning.current = false;
+      launchCommittedRef.current = false;
+      setLaunchCommitted(false);
       setLaunching(false);
+      setLaunchTarget(null);
       onLaunched(versionId, model, status);
     } catch (error) {
+      if (launchAbort.current || seq !== launchSeq.current) return;
+      launchRunning.current = false;
+      launchCommittedRef.current = false;
+      setLaunchCommitted(false);
+      setLaunching(false);
       setStage(null);
       setLaunchStep(0);
-      setLaunching(false);
-      const message = errorText(error);
+      const rawMessage = errorText(error);
       const environment = await downloadApi.launchEnvironment(versionId).catch(() => null);
-      if (environment && (!environment.javaOk || /检查\s*Java失败/.test(message))) {
+      if (launchAbort.current || seq !== launchSeq.current) return;
+      if (environment && (!environment.javaOk || /检查\s*Java失败/.test(rawMessage))) {
         setJavaIssue({
           versionId,
           loader: model,
+          name,
           requiredJava: environment.requiredJava,
           recommendedFeature: environment.recommendedFeature,
           message:
-            environment.javaMessage || message.replace(/^检查\s*Java失败：/, "") || message,
+            environment.javaMessage || rawMessage.replace(/^检查\s*Java失败：/, "") || rawMessage,
         });
+        setLaunchTarget(null);
         return;
       }
-      onToast(message);
+      const rawLog = await downloadApi.launchLogTail(120, versionId).catch(() => [] as string[]);
+      if (launchAbort.current || seq !== launchSeq.current) return;
+      const safeMessage = redactSensitiveText(rawMessage);
+      const safeLog = rawLog.map(redactSensitiveText);
+      setFailure({
+        versionId,
+        loader: model,
+        name,
+        message: safeMessage,
+        log: safeLog,
+        diagnosis: diagnoseLaunchFailure(safeMessage, safeLog),
+      });
+      setLaunchTarget(null);
+      onToast(safeMessage);
     }
   };
 
@@ -539,15 +689,16 @@ export function VersionsPage({
     setJavaIssue(null);
     if (!pending) return;
     onToast(`Java ${entry.version} 安装完成，正在重新启动游戏`);
-    await runLaunch(pending.versionId, pending.loader);
+    await runLaunch(pending.versionId, pending.loader, pending.name);
   };
 
   useEffect(() => {
     if (!launching) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    const launchingId = launchTarget?.versionId ?? "";
     void watchGameStage((event) => {
-      if (!disposed) {
+      if (!disposed && (!launchingId || event.versionId === launchingId)) {
         setStage(event);
         const next =
           { resolve: 2, java: 3, arguments: 5, spawn: 6, ready: 8 }[event.stage] ?? 0;
@@ -561,13 +712,19 @@ export function VersionsPage({
       disposed = true;
       unlisten?.();
     };
-  }, [launching]);
+  }, [launching, launchTarget?.versionId]);
 
   const cancelLaunch = () => {
+    if (launchCommittedRef.current) return;
+    launchAbort.current = true;
+    launchSeq.current += 1;
+    launchRunning.current = false;
     setLaunching(false);
+    setLaunchCommitted(false);
+    setLaunchTarget(null);
     setStage(null);
     setLaunchStep(0);
-    onToast("已取消等待，游戏如果已开始启动会继续运行");
+    onToast("已取消启动");
   };
 
   useEffect(() => {
@@ -694,7 +851,7 @@ export function VersionsPage({
       onNavigate("running");
       return;
     }
-    void runLaunch(currentId, loader);
+    void runLaunch(currentId, loader, current.id);
   };
 
   const versionPath = (id: string) =>
@@ -705,8 +862,93 @@ export function VersionsPage({
       onNavigate("running");
       return;
     }
-    void runLaunch(entry.id, toLoader(entry.loader));
+    if (launchRunning.current) return;
+    void runLaunch(entry.id, toLoader(entry.loader), entry.id);
   };
+
+  const openInstanceDir = (entry: InstalledVersion, knownPath?: string | null) => {
+    if (!isDesktop()) {
+      onToast("打开实例目录需在桌面窗口中运行");
+      return;
+    }
+    const path = (knownPath ?? "").trim() || (gameDir.trim() ? versionPath(entry.id) : "");
+    if (path) {
+      downloadApi.openPath(path).catch((error) => onToast(errorText(error)));
+      return;
+    }
+    downloadApi
+      .instanceOverview(entry.id)
+      .then((info) => downloadApi.openPath(info.path))
+      .catch((error) => onToast(errorText(error)));
+  };
+
+  const openEntry = (entry: InstalledVersion) => {
+    if (entry.id !== currentId) {
+      setResources(EMPTY);
+      setOverview(null);
+      setAnalysis(null);
+      setResourceQuery("");
+    }
+    setSelected(entry.id);
+    setTab("overview");
+    setView("detail");
+    writeTabHash("overview");
+  };
+
+  const backToList = () => {
+    setView("list");
+    setTab("overview");
+    writeTabHash("overview");
+  };
+
+  const openInstanceTab = (entry: InstalledVersion, next: Tab) => {
+    const active = runningIds.has(entry.id);
+    if (entry.id !== currentId) {
+      setResources(EMPTY);
+      setOverview(null);
+      setAnalysis(null);
+      setResourceQuery("");
+    }
+    setSelected(entry.id);
+    setView("detail");
+    setTab(next);
+    writeTabHash(next);
+    if (next === "logs") {
+      setLogName(active ? "turf-launcher.log" : "latest.log");
+      setResources((previous) => ({ ...previous, logs: [] }));
+      setResourceNonce((value) => value + 1);
+    }
+  };
+
+  const makeHome = (entry: InstalledVersion) => {
+    const key = homeKey(entry.id, toLoader(entry.loader));
+    if (homeValue === key) {
+      onToast(`${entry.id} 已是首页当前实例`);
+      return;
+    }
+    writeHomeVersion(key);
+    setHomeValue(key);
+    onToast(`已将 ${entry.id} 设为首页当前实例`);
+  };
+
+  const copyEntryName = async (entry: InstalledVersion) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("当前环境不支持剪贴板");
+      await navigator.clipboard.writeText(entry.id);
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
+      setCopiedId(entry.id);
+      onToast("已复制实例名称");
+      copiedTimer.current = window.setTimeout(() => {
+        copiedTimer.current = null;
+        setCopiedId((value) => (value === entry.id ? null : value));
+      }, 1400);
+    } catch (error) {
+      onToast(`复制失败：${errorText(error)}`);
+    }
+  };
+
+  const deleteMessage = (entry: InstalledVersion) =>
+    `将删除实例「${entry.id}」及其 versions 目录下的实例文件夹，其中的存档、配置、Mod、资源包与光影等文件会一并移除，且不可恢复。若该实例被其他实例继承，删除会被拒绝。`;
 
   const removeEntry = async (entry: InstalledVersion) => {
     if (runningIds.has(entry.id)) {
@@ -715,7 +957,7 @@ export function VersionsPage({
     }
     const ok = await confirm({
       title: "删除实例",
-      message: `删除实例 ${entry.id}？只会删除 versions 下的该版本目录。`,
+      message: deleteMessage(entry),
       confirmLabel: "删除",
       danger: true,
     });
@@ -833,15 +1075,29 @@ export function VersionsPage({
     }
   };
 
-  // 点击任意空白处关闭右键菜单。
+  // 菜单打开时接管定位与焦点：按实际尺寸收回视口，首项可聚焦；外点、失焦或缩放即关闭。
+  useLayoutEffect(() => {
+    if (!menu) return;
+    const element = menuRef.current;
+    if (!element) return;
+    const margin = 8;
+    const left = Math.min(menu.x, window.innerWidth - margin - element.offsetWidth);
+    const top = Math.min(menu.y, window.innerHeight - margin - element.offsetHeight);
+    element.style.left = `${Math.max(margin, left)}px`;
+    element.style.top = `${Math.max(margin, top)}px`;
+    element.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus({ preventScroll: true });
+  }, [menu]);
+
   useEffect(() => {
     if (!menu) return;
     const close = () => setMenu(null);
     window.addEventListener("pointerdown", close);
     window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("pointerdown", close);
       window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
     };
   }, [menu]);
 
@@ -851,9 +1107,10 @@ export function VersionsPage({
       onToast("实例正在运行，请先结束游戏再删除");
       return;
     }
+    if (!current) return;
     const ok = await confirm({
       title: "删除实例",
-      message: `删除实例 ${currentId}？只会删除 versions 下的该版本目录。`,
+      message: deleteMessage(current),
       confirmLabel: "删除",
       danger: true,
     });
@@ -866,6 +1123,39 @@ export function VersionsPage({
     } catch (error) {
       onToast(errorText(error));
     }
+  };
+
+  const copyFailureLog = async () => {
+    if (!failure) return;
+    const text = failure.log.length ? failure.log.join("\n") : failure.message;
+    try {
+      await navigator.clipboard.writeText(redactSensitiveText(text));
+      onToast("启动日志已复制");
+    } catch {
+      onToast("复制失败，请手动选择日志文本");
+    }
+  };
+
+  const handleFailureAction = (action: FailureAction) => {
+    if (!failure) return;
+    const target = failure;
+    setFailure(null);
+    if (action === "retry") {
+      window.setTimeout(() => {
+        void runLaunch(target.versionId, target.loader, target.name);
+      }, 0);
+      return;
+    }
+    if (action === "logs" || action === "instance-settings") {
+      const entry = installed.find((item) => item.id === target.versionId);
+      if (entry) {
+        openInstanceTab(entry, action === "logs" ? "logs" : "settings");
+        return;
+      }
+    }
+    if (action === "java") onNavigate("settings", "settings/java");
+    else if (action === "account") onNavigate("account");
+    else if (action === "download") onNavigate("download");
   };
 
   /// 游戏进程的 stdout/stderr 由 Rust 侧逐行推送，日志页跟随当前实例实时追加。
@@ -903,6 +1193,7 @@ export function VersionsPage({
   useEffect(
     () => () => {
       if (logsCopiedTimer.current !== null) window.clearTimeout(logsCopiedTimer.current);
+      if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current);
     },
     []
   );
@@ -927,7 +1218,7 @@ export function VersionsPage({
       return;
     }
     void refresh();
-    void refreshResources();
+    if (view === "detail") void refreshResources();
   };
 
   const changeLog = (name: string) => {
@@ -950,138 +1241,166 @@ export function VersionsPage({
   /* ================= 动画 ================= */
 
   useLayoutEffect(() => {
+    if (view === "detail") rootRef.current?.closest(".main")?.scrollTo({ top: 0 });
+  }, [view, tab]);
+
+  // 入场只播一次：ref 拦截 StrictMode 的二次执行与列表→详情的往返，避免内容停在透明或反复重播。
+  useLayoutEffect(() => {
+    if (view !== "list") return;
     const root = rootRef.current;
-    if (!root) return;
+    if (!root || listIntroDone.current) return;
+    listIntroDone.current = true;
+    if (prefersReducedMotion()) return;
     const ctx = gsap.context(() => {
-      gsap.from(".page-head > *", { y: 10, opacity: 0, duration: 0.4, stagger: 0.06, ease: "power3.out" });
-      gsap.from(".inst-toolbar", {
-        y: 10,
-        opacity: 0,
-        duration: 0.34,
-        ease: "power3.out",
-        delay: 0.04,
-      });
+      gsap.fromTo(
+        ".page-head > *, .inst-toolbar",
+        { y: 8, opacity: 0 },
+        {
+          y: 0,
+          opacity: 1,
+          duration: 0.36,
+          stagger: 0.05,
+          ease: "power3.out",
+          clearProps: "opacity,transform",
+        }
+      );
     }, root);
     return () => ctx.revert();
   }, [view]);
 
-  // 实例卡片入场：首次进入逐项上浮，筛选变化时只做轻量重排，避免整屏重播
+  // 卡片首次出现时最多错开 16 项；搜索、筛选、数据刷新与往返详情都不重播。
   useLayoutEffect(() => {
+    if (view !== "list") return;
     const root = rootRef.current;
     if (!root) return;
-    const rows = root.querySelectorAll(".inst-tile, .inst-row");
+    if (rowsSeen.current.has(viewMode)) return;
+    const rows = Array.from(
+      root.querySelectorAll<HTMLElement>(".inst-tile, .inst-row")
+    ).slice(0, 16);
     if (!rows.length) return;
-    const first = listFirstRun.current;
-    listFirstRun.current = false;
+    rowsSeen.current.add(viewMode);
+    if (prefersReducedMotion()) return;
     const ctx = gsap.context(() => {
       gsap.fromTo(
         rows,
-        { y: first ? 8 : 4, opacity: 0 },
+        { y: 8, opacity: 0 },
         {
           y: 0,
           opacity: 1,
-          duration: first ? 0.28 : 0.18,
-          stagger: first ? 0.03 : 0.012,
-          ease: "power3.out",
+          duration: 0.26,
+          stagger: 0.022,
+          ease: "power2.out",
+          clearProps: "opacity,transform",
         }
       );
     }, root);
     return () => ctx.revert();
   }, [filtered.length, view, viewMode]);
 
-  // 详情页内容淡入：进入详情与切换 Tab 都走这里
   useLayoutEffect(() => {
     if (view !== "detail") return;
     const root = rootRef.current;
-    if (!root) return;
-    const content = root.querySelector(".inst-vcontent");
-    if (!content) return;
-    const tween = gsap.fromTo(
-      content,
-      { opacity: 0, y: 10 },
-      { opacity: 1, y: 0, duration: 0.3, ease: "power3.out" }
-    );
-    return () => {
-      tween.kill();
-    };
-  }, [tab, view]);
-
-  // 进入详情页时头部与侧栏入场；依赖 view 才能覆盖「点击默认选中实例」的情况
-  useLayoutEffect(() => {
-    if (view !== "detail") return;
-    const root = rootRef.current;
-    if (!root) return;
+    if (!root || detailIntroDone.current) return;
+    detailIntroDone.current = true;
+    if (prefersReducedMotion()) return;
     const ctx = gsap.context(() => {
-      // gsap.context 的选择器只查 scope 内部，根元素要直接传引用。
-      gsap.from(root, {
-        opacity: 0,
-        x: 14,
-        duration: 0.3,
-        ease: "power3.out",
-        // 结束时清掉 transform，否则页内的 fixed 覆盖层会相对容器定位。
-        clearProps: "transform",
-      });
-      gsap.from(".inst-detail-head", {
-        opacity: 0,
-        y: -6,
-        duration: 0.3,
-        ease: "power3.out",
-        delay: 0.04,
-      });
-      gsap.from(".inst-vtabs", {
-        opacity: 0,
-        x: -8,
-        duration: 0.32,
-        ease: "power3.out",
-        delay: 0.06,
-      });
+      gsap.fromTo(
+        ".inst-detail-head",
+        { opacity: 0, y: -6 },
+        {
+          opacity: 1,
+          y: 0,
+          duration: 0.28,
+          ease: "power3.out",
+          clearProps: "opacity,transform",
+        }
+      );
+      gsap.fromTo(
+        ".inst-vtabs",
+        { opacity: 0, x: -8 },
+        {
+          opacity: 1,
+          x: 0,
+          duration: 0.3,
+          delay: 0.04,
+          ease: "power3.out",
+          clearProps: "opacity,transform",
+        }
+      );
     }, root);
     return () => ctx.revert();
   }, [view]);
 
-  // 侧栏选中指示器跟随当前分区滑动
+  // 切换分区或实例时内容轻量淡入；同一键只播一次，数据刷新不参与依赖。
+  useLayoutEffect(() => {
+    if (view !== "detail") return;
+    const root = rootRef.current;
+    if (!root) return;
+    const key = `${currentId}|${tab}`;
+    if (contentAnimKey.current === key) return;
+    const first = contentAnimKey.current === "";
+    contentAnimKey.current = key;
+    if (prefersReducedMotion()) return;
+    const content = root.querySelector<HTMLElement>(".inst-vcontent");
+    if (!content) return;
+    const tween = gsap.fromTo(
+      content,
+      { opacity: 0, y: first ? 8 : 5 },
+      {
+        opacity: 1,
+        y: 0,
+        duration: first ? 0.28 : 0.2,
+        ease: "power2.out",
+        clearProps: "opacity,transform",
+      }
+    );
+    return () => {
+      tween.kill();
+      gsap.set(content, { clearProps: "opacity,transform" });
+    };
+  }, [tab, currentId, view]);
+
+  // 分区指示器高度固定，只补间 translateY；宽度不足转为横向分区后由静态高亮接管。
   useLayoutEffect(() => {
     if (view !== "detail" || !vtabsRef.current) return;
     const nav = vtabsRef.current;
     const active = nav.querySelector<HTMLElement>(".inst-vtab.on");
     const indicator = nav.querySelector<HTMLElement>(".inst-vtab-indicator");
     if (!active || !indicator) return;
-
     const top = active.offsetTop;
-    const height = active.offsetHeight;
-    if (!indicator.dataset.ready) {
-      indicator.dataset.ready = "1";
-      gsap.set(indicator, { y: top, height, opacity: 1 });
+    const state = indicatorState.current;
+    if (state.element !== indicator) {
+      indicatorState.current = { element: indicator, top };
+      gsap.set(indicator, { y: top, opacity: 1 });
       return;
     }
-    const tween = gsap.to(indicator, {
-      y: top,
-      height,
-      opacity: 1,
-      duration: 0.26,
-      ease: "power2.out",
-    });
+    if (state.top === top) return;
+    state.top = top;
+    if (prefersReducedMotion()) {
+      gsap.set(indicator, { y: top, opacity: 1 });
+      return;
+    }
+    const tween = gsap.to(indicator, { y: top, duration: 0.24, ease: "power2.out" });
     return () => {
       tween.kill();
     };
   }, [tab, view]);
 
-  // 概览分节依次入场
-  useLayoutEffect(() => {
-    if (view !== "detail" || tab !== "overview") return;
-    const root = rootRef.current;
-    if (!root) return;
-    const blocks = root.querySelectorAll(".inst-block");
-    if (!blocks.length) return;
-    const tween = gsap.fromTo(
-      blocks,
-      { opacity: 0, y: 12 },
-      { opacity: 1, y: 0, duration: 0.34, stagger: 0.06, ease: "power3.out", delay: 0.06 }
-    );
-    return () => {
-      tween.kill();
+  useEffect(() => {
+    if (view !== "detail") return;
+    const reposition = () => {
+      const nav = vtabsRef.current;
+      if (!nav) return;
+      const active = nav.querySelector<HTMLElement>(".inst-vtab.on");
+      const indicator = nav.querySelector<HTMLElement>(".inst-vtab-indicator");
+      if (!active || !indicator) return;
+      const top = active.offsetTop;
+      indicatorState.current = { element: indicator, top };
+      gsap.set(indicator, { y: top, opacity: 1 });
     };
-  }, [tab, view, currentId]);
+    window.addEventListener("resize", reposition);
+    return () => window.removeEventListener("resize", reposition);
+  }, [view]);
 
   /* ================= 渲染 ================= */
 
@@ -1157,6 +1476,7 @@ export function VersionsPage({
                 type="button"
                 className="icon-btn"
                 title="删除"
+                aria-label={`删除 ${file.name}`}
                 onClick={() => removeFile(file)}
               >
                 <Trash2 size={15} />
@@ -1235,6 +1555,7 @@ export function VersionsPage({
                     key={name}
                     type="button"
                     className={`btn ${logName === name ? "primary" : "outline"}`}
+                    aria-pressed={logName === name}
                     onClick={() => changeLog(name)}
                   >
                     {name}
@@ -1862,14 +2183,6 @@ export function VersionsPage({
   const supportedShaders = resources.shaders.filter((file) => file.compatible);
   const supportedDatapacks = resources.datapacks.filter((file) => file.compatible);
 
-  const INSTANCE_FILTERS = [
-    { id: "all", label: "全部" },
-    { id: "vanilla", label: "原版" },
-    { id: "fabric", label: "Fabric" },
-    { id: "forge", label: "Forge" },
-    { id: "neoforge", label: "NeoForge" },
-  ];
-
   const TAB_GROUPS: { title: string; ids: Tab[] }[] = [
     { title: "实例", ids: ["overview", "settings"] },
     { title: "资源", ids: ["mods", "resourcepacks", "shaders", "datapacks", "worlds"] },
@@ -1878,24 +2191,22 @@ export function VersionsPage({
 
   const tabMeta = (id: Tab) => TABS.find((entry) => entry.id === id) ?? TABS[0];
 
-  const openEntry = (entry: InstalledVersion) => {
-    setSelected(entry.id);
-    setTab("overview");
-    setView("detail");
+  const openMenuAt = (
+    x: number,
+    y: number,
+    entry: InstalledVersion,
+    trigger: HTMLElement | null
+  ) => {
+    menuTriggerRef.current = trigger;
+    setMenu({ x, y, entry });
   };
 
-  const openMenuAt = (x: number, y: number, entry: InstalledVersion) => {
-    setSelected(entry.id);
-    setMenu({
-      x: Math.min(Math.max(8, x), window.innerWidth - 200),
-      y: Math.min(Math.max(8, y), window.innerHeight - 250),
-      entry,
-    });
-  };
-
-  const openMenu = (event: ReactMouseEvent, entry: InstalledVersion) => {
+  const openMenu = (event: ReactMouseEvent<HTMLElement>, entry: InstalledVersion) => {
     event.preventDefault();
-    openMenuAt(event.clientX, event.clientY, entry);
+    const trigger = event.currentTarget.querySelector<HTMLElement>(
+      ".inst-tile-more, .inst-row-more, .inst-tile-open, .inst-row-open"
+    );
+    openMenuAt(event.clientX, event.clientY, entry, trigger);
   };
 
   const openMenuFromButton = (
@@ -1904,7 +2215,49 @@ export function VersionsPage({
   ) => {
     event.stopPropagation();
     const rect = event.currentTarget.getBoundingClientRect();
-    openMenuAt(rect.right - 190, rect.bottom + 4, entry);
+    openMenuAt(rect.right - 188, rect.bottom + 6, entry, event.currentTarget);
+  };
+
+  const closeMenu = (restoreFocus = true) => {
+    const trigger = menuTriggerRef.current;
+    setMenu(null);
+    if (restoreFocus && trigger?.isConnected) trigger.focus();
+  };
+
+  // 菜单项动作前先把焦点交还触发按钮：随后打开的弹窗会记录它作为关闭后的回焦目标。
+  const runMenuAction = (action: () => void) => {
+    const trigger = menuTriggerRef.current;
+    if (trigger?.isConnected) trigger.focus();
+    setMenu(null);
+    action();
+  };
+
+  const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      const trigger = menuTriggerRef.current;
+      if (trigger?.isConnected) trigger.focus();
+      setMenu(null);
+      return;
+    }
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")
+    );
+    if (!items.length) return;
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    let next = index;
+    if (event.key === "ArrowDown") next = index < 0 ? 0 : (index + 1) % items.length;
+    else if (event.key === "ArrowUp") next = index <= 0 ? items.length - 1 : index - 1;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = items.length - 1;
+    else return;
+    event.preventDefault();
+    items[next]?.focus();
   };
 
   const importDialog = packForm
@@ -2167,89 +2520,122 @@ export function VersionsPage({
 
   const menuElement = menu
     ? createPortal(
-        <div
-          className="inst-menu"
-          style={{ left: menu.x, top: menu.y }}
-          onPointerDown={(event) => event.stopPropagation()}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              const entry = menu.entry;
-              setMenu(null);
-              launchEntry(entry);
-            }}
-          >
-            <Play size={14} />
-            {runningIds.has(menu.entry.id) ? "查看运行状态" : "启动游戏"}
-          </button>
-          <button
-            type="button"
-            disabled={runningIds.has(menu.entry.id)}
-            title={runningIds.has(menu.entry.id) ? "请先结束游戏再重命名" : undefined}
-            onClick={() => {
-              const entry = menu.entry;
-              setMenu(null);
-              openNameDialog("rename", entry);
-            }}
-          >
-            <Pencil size={14} />
-            重命名
-          </button>
-          <button
-            type="button"
-            disabled={runningIds.has(menu.entry.id)}
-            title={runningIds.has(menu.entry.id) ? "请先结束游戏再复制实例" : undefined}
-            onClick={() => {
-              const entry = menu.entry;
-              setMenu(null);
-              openNameDialog("duplicate", entry);
-            }}
-          >
-            <Copy size={14} />
-            复制实例
-          </button>
-          <button
-            type="button"
-            disabled={runningIds.has(menu.entry.id)}
-            title={runningIds.has(menu.entry.id) ? "请先结束游戏再导出备份" : undefined}
-            onClick={() => {
-              const entry = menu.entry;
-              setMenu(null);
-              void exportEntry(entry);
-            }}
-          >
-            <Archive size={14} />
-            导出备份
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              const entry = menu.entry;
-              setMenu(null);
-              open(versionPath(entry.id));
-            }}
-          >
-            <FolderOpen size={14} />
-            打开版本目录
-          </button>
-          <span className="inst-menu-sep" aria-hidden="true" />
-          <button
-            type="button"
-            className="danger"
-            disabled={runningIds.has(menu.entry.id)}
-            title={runningIds.has(menu.entry.id) ? "请先结束游戏再删除实例" : undefined}
-            onClick={() => {
-              const entry = menu.entry;
-              setMenu(null);
-              if (view === "detail") void removeInstance();
-              else void removeEntry(entry);
-            }}
-          >
-            <Trash2 size={14} />
-            删除实例
-          </button>
-        </div>,
+        (() => {
+          const entry = menu.entry;
+          const menuRunning = runningIds.has(entry.id);
+          const menuHome = isHomeEntry(entry);
+          return (
+            <div
+              ref={menuRef}
+              className="inst-menu"
+              role="menu"
+              aria-label={`${entry.id} 操作`}
+              onPointerDown={(event) => event.stopPropagation()}
+              onKeyDown={handleMenuKeyDown}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={launching && !menuRunning}
+                title={launching && !menuRunning ? "正在启动其他实例，请稍候" : undefined}
+                onClick={() => runMenuAction(() => launchEntry(entry))}
+              >
+                <Play size={15} />
+                {menuRunning ? "查看运行状态" : "启动游戏"}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runMenuAction(() => makeHome(entry))}
+              >
+                <House size={15} />
+                设为首页实例
+                {menuHome && <Check size={14} className="inst-menu-check" aria-hidden="true" />}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runMenuAction(() => openInstanceDir(entry))}
+              >
+                <FolderOpen size={15} />
+                打开实例目录
+              </button>
+              <span className="inst-menu-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runMenuAction(() => openInstanceTab(entry, "settings"))}
+              >
+                <Settings2 size={15} />
+                实例设置
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runMenuAction(() => openInstanceTab(entry, "logs"))}
+              >
+                <FileText size={15} />
+                查看运行日志
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => runMenuAction(() => void copyEntryName(entry))}
+              >
+                {copiedId === entry.id ? <Check size={15} /> : <ClipboardCopy size={15} />}
+                {copiedId === entry.id ? "已复制实例名称" : "复制实例名称"}
+              </button>
+              <span className="inst-menu-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={menuRunning}
+                title={menuRunning ? "请先结束游戏再重命名" : undefined}
+                onClick={() => runMenuAction(() => openNameDialog("rename", entry))}
+              >
+                <Pencil size={15} />
+                重命名
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={menuRunning}
+                title={menuRunning ? "请先结束游戏再复制实例" : undefined}
+                onClick={() => runMenuAction(() => openNameDialog("duplicate", entry))}
+              >
+                <Copy size={15} />
+                复制实例
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={menuRunning}
+                title={menuRunning ? "请先结束游戏再导出备份" : undefined}
+                onClick={() => runMenuAction(() => void exportEntry(entry))}
+              >
+                <Archive size={15} />
+                导出备份
+              </button>
+              <span className="inst-menu-sep" role="separator" />
+              <button
+                type="button"
+                role="menuitem"
+                className="danger"
+                disabled={menuRunning}
+                title={menuRunning ? "请先结束游戏再删除实例" : undefined}
+                onClick={() =>
+                  runMenuAction(() => {
+                    if (view === "detail") void removeInstance();
+                    else void removeEntry(entry);
+                  })
+                }
+              >
+                <Trash2 size={15} />
+                删除实例
+              </button>
+            </div>
+          );
+        })(),
         document.body
       )
     : null;
@@ -2262,34 +2648,190 @@ export function VersionsPage({
     />
   );
 
+  const secondaryFailureActions = failure
+    ? failure.diagnosis.actions.filter(
+        (item): item is Exclude<FailureAction, "retry" | "logs"> =>
+          item !== "retry" && item !== "logs"
+      )
+    : [];
+
+  const failureDialog = (
+    <Modal
+      open={failure !== null}
+      title="启动失败"
+      onClose={() => setFailure(null)}
+      width={620}
+      className="launch-failure-modal"
+    >
+      {failure && (
+        <>
+          <div className="launch-failure-head" data-modal-item>
+            <span className="launch-failure-icon" aria-hidden="true">
+              <TriangleAlert size={18} />
+            </span>
+            <div>
+              <span className="launch-failure-instance">{failure.name}</span>
+              <strong>{failure.diagnosis.category}</strong>
+            </div>
+            <span className="launch-failure-copy">已保留原始错误信息</span>
+          </div>
+          <div className="launch-failure-diag" data-modal-item>
+            <p>{failure.diagnosis.summary}</p>
+            <p className="launch-failure-suggestion">{failure.diagnosis.suggestion}</p>
+          </div>
+          <div className="launch-failure-raw" data-modal-item>
+            <span className="launch-failure-label">原始错误</span>
+            <pre>{failure.message}</pre>
+          </div>
+          <details className="launch-failure-details" data-modal-item>
+            <summary>
+              <span>启动日志</span>
+              <span className="launch-failure-log-count num">
+                {failure.log.length ? `最后 ${failure.log.length} 行` : "暂无日志"}
+              </span>
+            </summary>
+            <div className="launch-failure-log" role="log" aria-label="启动日志">
+              {failure.log.length ? (
+                failure.log.map((line, index) => (
+                  <div className="launch-failure-line" key={`${index}-${line}`}>
+                    {line}
+                  </div>
+                ))
+              ) : (
+                <div className="launch-failure-line is-dim">没有可用的启动日志</div>
+              )}
+            </div>
+          </details>
+          <div className="launch-failure-actions" data-modal-item>
+            <button
+              type="button"
+              className="btn plain launch-failure-copy-btn"
+              onClick={() => void copyFailureLog()}
+            >
+              <Copy size={14} />
+              复制日志
+            </button>
+            <div className="launch-failure-action-group">
+              {secondaryFailureActions.map((action) => (
+                <button
+                  key={action}
+                  type="button"
+                  className="btn outline"
+                  onClick={() => handleFailureAction(action)}
+                >
+                  {FAILURE_ACTION_LABEL[action]}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn outline"
+                onClick={() => handleFailureAction("logs")}
+              >
+                查看日志
+              </button>
+              {failure.diagnosis.actions.includes("retry") ? (
+                <button
+                  type="button"
+                  className="btn primary"
+                  data-autofocus
+                  onClick={() => handleFailureAction("retry")}
+                >
+                  <RefreshCw size={14} />
+                  重试启动
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn primary"
+                  data-autofocus
+                  onClick={() => setFailure(null)}
+                >
+                  关闭
+                </button>
+              )}
+            </div>
+          </div>
+        </>
+      )}
+    </Modal>
+  );
+
+  const launchDialog = (
+    <LaunchProgressDialog
+      open={launching}
+      steps={[
+        "Java 环境",
+        "验证账户",
+        "检查文件完整性",
+        "补全文件",
+        "准备环境",
+        "解压原生库",
+        "构建启动参数",
+        "启动游戏",
+      ]}
+      activeStep={launchStep}
+      status={stage?.label || "正在启动…"}
+      percent={stage?.progress ?? 0}
+      onCancel={cancelLaunch}
+      cancellable={!launchCommitted}
+    />
+  );
+
   if (view === "detail" && currentId) {
+    const detailRunning = runningIds.has(currentId);
+    const detailLaunching = launching && launchTarget?.versionId === currentId;
+    const detailLoader = current ? loaderText(current) : "原版";
+    const detailGameVersion = current?.gameVersion?.trim() || "—";
+    const detailDate = dateOf(overview?.modified || current?.modified || 0);
     return (
       <div className="page inst-detail-page" ref={rootRef}>
         <header className="inst-detail-head">
-          <button
-            type="button"
-            className="icon-btn inst-round"
-            title="返回实例列表"
-            aria-label="返回实例列表"
-            onClick={() => setView("list")}
-          >
-            <ArrowLeft size={17} />
-          </button>
-          <span className="inst-detail-icon">
-            <InstanceIcon
-              size={48}
-              version={currentId}
-              iconUrl={overview?.iconUrl}
-              loader={overview?.loader}
-            />
-          </span>
-          <div className="inst-detail-title">
-            <h1>{currentId}</h1>
-            <p>
-              {overview
-                ? `${current?.loader ?? "原版"} · ${dateOf(overview.modified)}`
-                : "—"}
-            </p>
+          <div className="inst-detail-leading">
+            <button
+              type="button"
+              className="icon-btn inst-round inst-back"
+              title="返回实例列表"
+              aria-label="返回实例列表"
+              onClick={backToList}
+            >
+              <ArrowLeft size={17} />
+            </button>
+            <span className="inst-detail-icon">
+              <InstanceIcon
+                size={48}
+                version={currentId}
+                iconUrl={overview?.iconUrl ?? current?.iconUrl}
+                loader={overview?.loader ?? current?.loader}
+              />
+            </span>
+            <div className="inst-detail-title">
+              <div className="inst-detail-name-row">
+                <h1 title={currentId}>{currentId}</h1>
+                {homeId === currentId && (
+                  <span className="badge inst-home">
+                    <House size={11} strokeWidth={2} />
+                    首页
+                  </span>
+                )}
+                {detailRunning && (
+                  <span className="badge inst-running">
+                    <span className="inst-running-dot" aria-hidden="true" />
+                    运行中
+                  </span>
+                )}
+                {current && !current.hasJar && <span className="badge warn">缺客户端</span>}
+              </div>
+              <p
+                className="inst-detail-sub"
+                title={`Minecraft ${detailGameVersion} · ${detailLoader} · ${detailDate}`}
+              >
+                <span>Minecraft {detailGameVersion}</span>
+                <span className="inst-detail-dot" aria-hidden="true">·</span>
+                <span className="inst-detail-loader">{detailLoader}</span>
+                <span className="inst-detail-dot" aria-hidden="true">·</span>
+                <span className="num">{detailDate}</span>
+              </p>
+            </div>
           </div>
           <div className="inst-detail-actions">
             <button
@@ -2298,6 +2840,7 @@ export function VersionsPage({
               title="刷新实例信息"
               aria-label="刷新实例信息"
               disabled={loading}
+              aria-busy={loading || undefined}
               onClick={refreshAll}
             >
               <ActionIcon active={loading} busy={LoaderCircle} idle={RefreshCw} />
@@ -2305,11 +2848,18 @@ export function VersionsPage({
             <button
               type="button"
               className="btn primary inst-launch"
-              disabled={launching}
+              disabled={!detailRunning && launching}
+              title={detailRunning ? "游戏正在运行，点击查看运行状态" : undefined}
+              aria-label={detailRunning ? `查看 ${currentId} 的运行状态` : `启动 ${currentId}`}
+              aria-busy={detailLaunching || undefined}
               onClick={launch}
             >
-              <ActionIcon active={launching} busy={LoaderCircle} idle={Play} />
-              {launching ? "正在启动" : runningIds.has(currentId) ? "运行中" : "启动游戏"}
+              {detailRunning ? (
+                <Play size={15} fill="currentColor" />
+              ) : (
+                <ActionIcon active={detailLaunching} busy={LoaderCircle} idle={Play} />
+              )}
+              {detailRunning ? "运行中" : detailLaunching ? "正在启动" : "启动游戏"}
             </button>
             <button
               type="button"
@@ -2317,23 +2867,23 @@ export function VersionsPage({
               title="打开实例目录"
               aria-label="打开实例目录"
               disabled={!overview}
-              onClick={() => overview && open(overview.path)}
+              onClick={() => current && openInstanceDir(current, overview?.path)}
             >
               <FolderOpen size={16} />
             </button>
             <button
               type="button"
-              className="icon-btn inst-round"
+              className={`icon-btn inst-round${menu?.entry.id === currentId ? " is-open" : ""}`}
               title="更多操作"
               aria-label="更多操作"
               aria-haspopup="menu"
+              aria-expanded={menu?.entry.id === currentId}
               onClick={(event) => current && openMenuFromButton(event, current)}
             >
               <Ellipsis size={16} />
             </button>
           </div>
         </header>
-
 
         <div className="inst-detail-body">
           <nav className="inst-vtabs" aria-label="实例分区" ref={vtabsRef}>
@@ -2348,6 +2898,7 @@ export function VersionsPage({
                       key={id}
                       type="button"
                       className={`inst-vtab${tab === id ? " on" : ""}`}
+                      aria-current={tab === id ? "page" : undefined}
                       onClick={() => goTab(id)}
                     >
                       <meta.Icon size={14} />
@@ -2365,24 +2916,13 @@ export function VersionsPage({
         {menuElement}
         {nameDialogElement}
         {javaDialogElement}
+        {failureDialog}
         {importDialog}
         {confirmDialog}
+        {launchDialog}
       </div>
     );
   }
-
-  const launchSteps = [
-    "Java 环境",
-    "验证账户",
-    "检查文件完整性",
-    "补全文件",
-    "准备环境",
-    "解压原生库",
-    "构建启动参数",
-    "启动游戏",
-  ];
-  const launchPercent = stage?.progress ?? 0;
-  const launchStatus = stage?.label || "正在启动…";
 
   return (
     <div className="page" ref={rootRef}>
@@ -2390,86 +2930,104 @@ export function VersionsPage({
         <div>
           <BackLink onBack={onBack} />
           <h1 className="page-title">实例管理</h1>
-          <p className="page-sub">共 {installed.length} 个本地版本</p>
+          {installed.length > 0 && <p className="page-sub">{installed.length} 个本地实例</p>}
         </div>
         <div className="head-actions">
-          <button type="button" className="btn outline" onClick={refreshAll} disabled={loading}>
-            <RefreshCw size={15} />
+          {installed.length > 0 && (
+            <button type="button" className="btn outline" onClick={() => void pickModpack()}>
+              <PackagePlus size={15} />
+              导入整合包
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn outline inst-refresh"
+            title="重新扫描本地实例"
+            onClick={refreshAll}
+            disabled={loading}
+            aria-busy={loading || undefined}
+          >
+            <ActionIcon active={loading} busy={LoaderCircle} idle={RefreshCw} />
             刷新
           </button>
         </div>
       </header>
 
-      <div className="inst-toolbar">
-        <SearchField placeholder="搜索版本或加载器" value={query} onChange={setQuery} />
-        <div className="inst-filters">
-          {INSTANCE_FILTERS.map((filter) => {
-            const count =
-              filter.id === "all"
-                ? installed.length
-                : installed.filter((entry) =>
-                    filter.id === "vanilla"
-                      ? entry.loader === "原版" || entry.loader.toLowerCase() === "vanilla"
-                      : entry.loader.toLowerCase() === filter.id
-                  ).length;
-            return (
+      {installed.length > 0 && (
+        <div className="inst-toolbar">
+          <SearchField placeholder="搜索实例、版本或加载器" value={query} onChange={setQuery} />
+          <Select
+            value={activeLoader}
+            options={[
+              { value: "all", label: "全部加载器", hint: String(installed.length) },
+              ...Array.from(loaderCounts, ([label, count]) => ({ value: label, label, hint: String(count) })),
+            ]}
+            onChange={setLoaderFilter}
+            ariaLabel="按加载器筛选实例"
+            triggerClassName="inst-loader-select"
+          />
+          <div className="inst-toolbar-end">
+            <Select
+              value={sortBy}
+              options={Object.entries(SORT_LABEL).map(([value, label]) => ({ value, label }))}
+              onChange={(value) => setSortBy(value as SortBy)}
+              ariaLabel="实例排序"
+              triggerClassName="inst-sort-select"
+            />
+            <div className="inst-view-switch" role="group" aria-label="实例视图">
               <button
-                key={filter.id}
                 type="button"
-                className={`inst-filter${loaderFilter === filter.id ? " on" : ""}`}
-                onClick={() => setLoaderFilter(filter.id)}
+                className={viewMode === "grid" ? "on" : ""}
+                title="网格视图"
+                aria-label="网格视图"
+                aria-pressed={viewMode === "grid"}
+                onClick={() => setViewMode("grid")}
               >
-                {filter.label}
-                <em>{count}</em>
+                <LayoutGrid size={15} />
               </button>
-            );
-          })}
-        </div>
-        <div className="inst-toolbar-end">
-          <button
-            type="button"
-            className="btn outline inst-import"
-            title="导入整合包"
-            aria-label="导入整合包"
-            onClick={() => void pickModpack()}
-          >
-            <PackagePlus size={15} />
-            <span className="inst-import-label">导入整合包</span>
-          </button>
-          <button
-            type="button"
-            className="btn outline inst-sort"
-            title={`当前排序：${SORT_LABEL[sortBy]}（点击切换）`}
-            aria-label={`排序：${SORT_LABEL[sortBy]}，点击切换`}
-            onClick={() =>
-              setSortBy((value) =>
-                value === "recent" ? "name" : value === "name" ? "name-desc" : "recent"
-              )
-            }
-          >
-            <ArrowUpDown size={14} />
-            {SORT_LABEL[sortBy]}
-          </button>
-          <div className="inst-view-switch">
-            <button
-              type="button"
-              className={viewMode === "grid" ? "on" : ""}
-              title="网格视图"
-              onClick={() => setViewMode("grid")}
-            >
-              <LayoutGrid size={15} />
-            </button>
-            <button
-              type="button"
-              className={viewMode === "list" ? "on" : ""}
-              title="列表视图"
-              onClick={() => setViewMode("list")}
-            >
-              <List size={15} />
-            </button>
+              <button
+                type="button"
+                className={viewMode === "list" ? "on" : ""}
+                title="列表视图"
+                aria-label="列表视图"
+                aria-pressed={viewMode === "list"}
+                onClick={() => setViewMode("list")}
+              >
+                <List size={15} />
+              </button>
+            </div>
           </div>
         </div>
-      </div>
+      )}
+
+      {loadError && installed.length > 0 && (
+        <div className="inst-alert" role="alert">
+          <TriangleAlert size={15} aria-hidden="true" />
+          <span className="inst-alert-text">
+            刷新实例列表失败：{loadError}。当前显示上次扫描结果。
+          </span>
+          <button
+            type="button"
+            className="btn plain inst-alert-retry"
+            onClick={() => void refresh()}
+            disabled={loading}
+          >
+            重试
+          </button>
+        </div>
+      )}
+      {loading && installed.length === 0 && (
+        <LoadingState label="正在扫描本地版本" hint="读取本地 versions 目录" />
+      )}
+      {!loading && loadError && installed.length === 0 && (
+        <div className="inst-empty inst-error">
+          <ErrorState
+            message={`读取本地实例失败：${loadError}`}
+            onRetry={() => void refresh()}
+            retryLabel="重新扫描"
+          />
+        </div>
+      )}
 
       {viewMode === "grid" ? (
         <div className="inst-grid">
@@ -2477,15 +3035,21 @@ export function VersionsPage({
             const isRunning = runningIds.has(entry.id);
             const isVanilla =
               entry.loader === "原版" || entry.loader.toLowerCase() === "vanilla";
+            const isHome = isHomeEntry(entry);
+            const isLaunchThis = launching && launchTarget?.versionId === entry.id;
+            const menuOpen = menu?.entry.id === entry.id;
             return (
-              <button
-                type="button"
-                className={`inst-tile${isRunning ? " is-running" : ""}`}
+              <article
+                className={`inst-tile${isRunning ? " is-running" : ""}${isHome ? " is-home" : ""}${menuOpen ? " is-menu-open" : ""}`}
                 key={entry.id}
-                onClick={() => openEntry(entry)}
                 onContextMenu={(event) => openMenu(event, entry)}
               >
-                <span className="inst-tile-top">
+                <button
+                  type="button"
+                  className="inst-tile-open"
+                  title={`打开 ${entry.id} 的详情`}
+                  onClick={() => openEntry(entry)}
+                >
                   <span className="inst-tile-icon">
                     <InstanceIcon
                       size={48}
@@ -2498,52 +3062,74 @@ export function VersionsPage({
                     <span className="inst-tile-name" title={entry.id}>
                       {entry.id}
                     </span>
-                    <span className="inst-tile-version">
-                      Minecraft {entry.gameVersion || "—"}
+                    <span className="inst-tile-version">Minecraft {entry.gameVersion || "—"}</span>
+                  </span>
+                  <ChevronRight size={16} className="inst-tile-go" aria-hidden="true" />
+                </button>
+                <div className="inst-tile-tags">
+                  <span
+                    className={`inst-loader${isVanilla ? "" : " modded"}`}
+                    title={loaderText(entry)}
+                  >
+                    {loaderText(entry)}
+                  </span>
+                  {isHome && (
+                    <span className="badge inst-home">
+                      <House size={11} strokeWidth={2} aria-hidden="true" />
+                      首页
                     </span>
-                  </span>
-                </span>
-                <span className="inst-tile-tags">
-                  <span className={`inst-loader${isVanilla ? "" : " modded"}`}>
-                    {entry.loader}
-                  </span>
+                  )}
                   {isRunning && (
-                    <span className="badge accent inst-running">
+                    <span className="badge inst-running">
                       <span className="inst-running-dot" aria-hidden="true" />
                       运行中
                     </span>
                   )}
                   {!entry.hasJar && <span className="badge warn">缺客户端</span>}
-                </span>
-                <span className="inst-tile-foot">
-                  <span>{isRunning ? "游戏运行中" : shortDate(entry.modified)}</span>
-                  <span className="inst-tile-actions">
-                    <span
-                      className="inst-tile-launch"
-                      role="button"
-                      tabIndex={-1}
-                      title={isRunning ? "查看运行状态" : "启动游戏"}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        launchEntry(entry);
-                      }}
-                    >
-                      <Play size={12} fill="currentColor" />
-                      {isRunning ? "运行中" : "启动"}
-                    </span>
-                    <span
-                      className="inst-tile-more"
-                      role="button"
-                      tabIndex={-1}
-                      title="更多操作"
-                      aria-label={`${entry.id} 更多操作`}
-                      onClick={(event) => openMenuFromButton(event, entry)}
-                    >
-                      <Ellipsis size={14} />
-                    </span>
+                </div>
+                <div className="inst-tile-util">
+                  <span className="inst-tile-date num">
+                    {isRunning ? "游戏运行中" : shortDate(entry.modified) || "本地已安装"}
                   </span>
-                </span>
-              </button>
+                </div>
+                <div className="inst-tile-foot">
+                  <button
+                    type="button"
+                    className="inst-tile-launch"
+                    disabled={!isRunning && launching}
+                    title={
+                      isRunning
+                        ? "查看运行状态"
+                        : launching && !isLaunchThis
+                          ? "正在启动其他实例，请稍候"
+                          : `启动 ${entry.id}`
+                    }
+                    aria-label={isRunning ? `查看 ${entry.id} 的运行状态` : `启动 ${entry.id}`}
+                    aria-busy={isLaunchThis || undefined}
+                    onClick={() => launchEntry(entry)}
+                  >
+                    {isRunning ? (
+                      <Play size={13} fill="currentColor" />
+                    ) : isLaunchThis ? (
+                      <LoaderCircle size={14} className="spin" />
+                    ) : (
+                      <Play size={14} />
+                    )}
+                    <span>{isRunning ? "运行中" : isLaunchThis ? "正在启动" : "启动游戏"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="inst-tile-more"
+                    title="更多操作"
+                    aria-label={`${entry.id} 更多操作`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    onClick={(event) => openMenuFromButton(event, entry)}
+                  >
+                    <Ellipsis size={17} />
+                  </button>
+                </div>
+              </article>
             );
           })}
         </div>
@@ -2551,66 +3137,104 @@ export function VersionsPage({
         <div className="inst-rows">
           {filtered.map((entry) => {
             const isRunning = runningIds.has(entry.id);
+            const isHome = isHomeEntry(entry);
+            const isLaunchThis = launching && launchTarget?.versionId === entry.id;
+            const menuOpen = menu?.entry.id === entry.id;
+            const subline = `Minecraft ${entry.gameVersion || "—"} · ${loaderText(entry)} · ${
+              shortDate(entry.modified) || "本地已安装"
+            }`;
             return (
-              <button
-                type="button"
-                className={`inst-row${isRunning ? " is-running" : ""}`}
+              <article
+                className={`inst-row${isRunning ? " is-running" : ""}${isHome ? " is-home" : ""}${menuOpen ? " is-menu-open" : ""}`}
                 key={entry.id}
-                onClick={() => openEntry(entry)}
                 onContextMenu={(event) => openMenu(event, entry)}
               >
-                <span className="inst-row-icon">
-                  <InstanceIcon
-                    size={40}
-                    version={entry.id}
-                    iconUrl={entry.iconUrl}
-                    loader={entry.loader}
-                  />
-                </span>
-                <span className="inst-row-main">
-                  <strong>{entry.id}</strong>
-                  <span>
-                    {entry.gameVersion ? `Minecraft ${entry.gameVersion} · ` : ""}
-                    {entry.loader} · {shortDate(entry.modified)}
-                  </span>
-                </span>
-                {isRunning && (
-                  <span className="badge accent inst-running">
-                    <span className="inst-running-dot" aria-hidden="true" />
-                    运行中
-                  </span>
-                )}
-                {!entry.hasJar && <span className="badge warn">缺客户端</span>}
-                <span
-                  className="inst-row-launch"
-                  role="button"
-                  tabIndex={-1}
-                  title={isRunning ? "查看运行状态" : "启动游戏"}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    launchEntry(entry);
-                  }}
+                <button
+                  type="button"
+                  className="inst-row-open"
+                  title={`打开 ${entry.id} 的详情`}
+                  onClick={() => openEntry(entry)}
                 >
-                  <Play size={13} fill="currentColor" />
-                </span>
-                <span
+                  <span className="inst-row-icon">
+                    <InstanceIcon
+                      size={40}
+                      version={entry.id}
+                      iconUrl={entry.iconUrl}
+                      loader={entry.loader}
+                    />
+                  </span>
+                  <span className="inst-row-main">
+                    <span className="inst-row-title">
+                      <strong title={entry.id}>{entry.id}</strong>
+                      {isHome && (
+                        <span className="badge inst-home">
+                          <House size={11} strokeWidth={2} aria-hidden="true" />
+                          首页
+                        </span>
+                      )}
+                      {isRunning && (
+                        <span className="badge inst-running">
+                          <span className="inst-running-dot" aria-hidden="true" />
+                          运行中
+                        </span>
+                      )}
+                      {!entry.hasJar && <span className="badge warn">缺客户端</span>}
+                    </span>
+                    <span className="inst-row-sub" title={subline}>
+                      <span>Minecraft {entry.gameVersion || "—"}</span>
+                      <span className="inst-detail-dot" aria-hidden="true">
+                        ·
+                      </span>
+                      <span>{loaderText(entry)}</span>
+                      <span className="inst-detail-dot" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="num">{shortDate(entry.modified) || "本地已安装"}</span>
+                    </span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="inst-row-launch"
+                  disabled={!isRunning && launching}
+                  title={
+                    isRunning
+                      ? "查看运行状态"
+                      : launching && !isLaunchThis
+                        ? "正在启动其他实例，请稍候"
+                        : `启动 ${entry.id}`
+                  }
+                  aria-label={isRunning ? `查看 ${entry.id} 的运行状态` : `启动 ${entry.id}`}
+                  aria-busy={isLaunchThis || undefined}
+                  onClick={() => launchEntry(entry)}
+                >
+                  {isRunning ? (
+                    <Play size={13} fill="currentColor" />
+                  ) : isLaunchThis ? (
+                    <LoaderCircle size={14} className="spin" />
+                  ) : (
+                    <Play size={14} />
+                  )}
+                  <span>{isRunning ? "运行中" : isLaunchThis ? "正在启动" : "启动游戏"}</span>
+                </button>
+                <button
+                  type="button"
                   className="inst-row-more"
-                  role="button"
-                  tabIndex={-1}
                   title="更多操作"
                   aria-label={`${entry.id} 更多操作`}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
                   onClick={(event) => openMenuFromButton(event, entry)}
                 >
-                  <Ellipsis size={15} />
-                </span>
-                <ChevronRight size={15} className="inst-row-go" />
-              </button>
+                  <Ellipsis size={17} />
+                </button>
+              </article>
             );
           })}
         </div>
       )}
 
-      {!loading && filtered.length === 0 && (
+      {!loading && !(loadError && installed.length === 0) && filtered.length === 0 && (
         <div className="inst-empty">
           <EmptyState
             label={installed.length ? "没有匹配的实例" : "还没有本地版本"}
@@ -2637,10 +3261,10 @@ export function VersionsPage({
                 <button
                   type="button"
                   className="btn primary"
-                  onClick={() => onNavigate("download")}
+                  onClick={() => onNavigate("download", "download/game")}
                 >
                   <Download size={14} />
-                  前往下载中心
+                  下载新版本
                 </button>
                 <button
                   type="button"
@@ -2655,23 +3279,16 @@ export function VersionsPage({
           </div>
         </div>
       )}
-      {loading && <EmptyState label="正在扫描本地版本" />}
 
       {menuElement}
       {nameDialogElement}
       {javaDialogElement}
+      {failureDialog}
 
       {importDialog}
       {confirmDialog}
 
-      <LaunchProgressDialog
-        open={launching}
-        steps={launchSteps}
-        activeStep={launchStep}
-        status={launchStatus}
-        percent={launchPercent}
-        onCancel={cancelLaunch}
-      />
+      {launchDialog}
     </div>
   );
 }

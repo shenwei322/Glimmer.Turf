@@ -52,6 +52,7 @@ export function LaunchJavaDialog({ issue, onClose, onRepaired }: LaunchJavaDialo
   const feature = issue?.recommendedFeature ?? null;
 
   useEffect(() => {
+    if (!isDesktop()) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<JavaInstallProgress>("java://install", (event) => {

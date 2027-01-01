@@ -17,6 +17,7 @@ import { VersionsPage } from "./pages/VersionsPage";
 import { loaderLabel, type Account, type Loader, type RunningGame } from "./data";
 import { applyAppearance, loadAppearance } from "./lib/appearance";
 import { ACCOUNTS_CHANGED_EVENT } from "./lib/accountEvents";
+import { ensureDownloadCenterStarted } from "./lib/downloadTasks";
 import {
   downloadApi,
   isDesktop,
@@ -51,9 +52,11 @@ export default function App() {
 
   useEffect(() => {
     applyAppearance(loadAppearance());
+    ensureDownloadCenterStarted();
   }, []);
   const [accountList, setAccountList] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState("");
+  const [accountsLoaded, setAccountsLoaded] = useState(() => !isDesktop());
   const [running, setRunning] = useState<RunningGame[]>([]);
   const [crash, setCrash] = useState<{
     versionId: string;
@@ -65,16 +68,12 @@ export default function App() {
   const [droppedPack, setDroppedPack] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  const activeAccount = accountList.find((account) => account.id === activeAccountId) ?? {
-    id: "loading",
-    name: "Player",
-    type: "离线账户",
-    uuid: "",
-    tone: 0,
-  };
+  const activeAccount = accountList.find((account) => account.id === activeAccountId) ?? null;
 
   const mainRef = useRef<HTMLElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const homeRef = useRef<HTMLDivElement>(null);
+  const homeFirstRun = useRef(true);
   const syncRunningRef = useRef<() => void>(() => undefined);
 
   const showToast = pushToast;
@@ -91,9 +90,14 @@ export default function App() {
     });
   };
 
-  const navigate = useCallback((next: PageId) => {
+  const navigate = useCallback((next: PageId, targetHash?: string) => {
+    const nextHash = targetHash ?? next;
     // 比较完整路径：页面内子路由（如 #versions/mods）也应在点侧栏时回到默认页。
     const path = window.location.hash.replace(/^#\/?/, "");
+    if (next === page && targetHash) {
+      if (path !== targetHash) window.location.hash = targetHash;
+      return;
+    }
     if (next === page) {
       // 当前页已是目标页：子视图（实例详情、下载分类、设置分区等）没有独立的完整路由，
       // 直接重挂载页面回到根视图，同时把 hash 拨回根路径。
@@ -102,7 +106,7 @@ export default function App() {
       return;
     }
     setPage(next);
-    if (path !== next) window.location.hash = next;
+    if (path !== nextHash) window.location.hash = nextHash;
   }, [page]);
 
   const goHome = () => navigate("home");
@@ -248,18 +252,29 @@ export default function App() {
         .then((data) => {
           if (request !== latestRequest) return;
           setAccountList(
-            data.accounts.map((account) => ({
-              id: account.id,
-              name: account.username,
-              type: account.accountType as Account["type"],
-              uuid: account.uuid,
-              tone: account.uuid.length % 8,
-              status: account.accountType === "离线账户" ? "本地可用" : "正版账户",
-            }))
+            data.accounts.map((account) => {
+              const type: Account["type"] =
+                account.accountType === "微软账户"
+                  ? "微软账户"
+                  : account.accountType === "第三方账户"
+                    ? "第三方账户"
+                    : "离线账户";
+              return {
+                id: account.id,
+                name: account.username,
+                type,
+                uuid: account.uuid,
+                tone: account.uuid.length % 8,
+                status: type === "离线账户" ? "本地账户" : "已保存登录信息",
+              };
+            })
           );
           setActiveAccountId(data.activeId);
         })
-        .catch(() => undefined);
+        .catch(() => undefined)
+        .finally(() => {
+          if (request === latestRequest) setAccountsLoaded(true);
+        });
     };
     sync();
     window.addEventListener("focus", sync);
@@ -365,14 +380,40 @@ export default function App() {
 
   useLayoutEffect(() => {
     mainRef.current?.scrollTo({ top: 0 });
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (page === "home") {
+      const home = homeRef.current;
+      if (!home) return;
+      if (homeFirstRun.current || reduced) {
+        homeFirstRun.current = false;
+        gsap.set(home, { clearProps: "opacity,transform" });
+        return;
+      }
+      const tween = gsap.fromTo(
+        home,
+        { opacity: 0, y: 6 },
+        { opacity: 1, y: 0, duration: 0.28, ease: "power3.out", clearProps: "transform" }
+      );
+      return () => {
+        tween.kill();
+      };
+    }
+
+    homeFirstRun.current = false;
     const content = contentRef.current;
     if (!content) return;
+
+    if (reduced) {
+      gsap.set(content, { clearProps: "opacity,transform" });
+      return;
+    }
 
     /// 结束时清掉 transform，否则残留位移会让页面内的 fixed 元素（回顶按钮）相对容器定位。
     const tween = gsap.fromTo(
       content,
-      { opacity: 0, y: 8 },
-      { opacity: 1, y: 0, duration: 0.34, ease: "power3.out", clearProps: "transform" }
+      { opacity: 0, y: 6 },
+      { opacity: 1, y: 0, duration: 0.28, ease: "power3.out", clearProps: "transform" }
     );
 
     return () => {
@@ -402,9 +443,9 @@ export default function App() {
       <Sidebar
         page={page}
         collapsed={collapsed}
-        accountName={activeAccount.name}
-        accountType={activeAccount.type}
-        accountTone={activeAccount.tone}
+        accountName={activeAccount?.name ?? "未登录"}
+        accountType={activeAccount?.type ?? "未添加账户"}
+        accountTone={activeAccount?.tone ?? 0}
         runningCount={running.length}
         runningLabel={
           running[0] ? `${running[0].versionId} · ${loaderLabel[running[0].loader]}` : ""
@@ -418,18 +459,28 @@ export default function App() {
         <TitleBar />
 
         <main className="main" ref={mainRef} onScroll={handleMainScroll}>
-          <div ref={contentRef} key={`${page}-${navNonce}`} className="page-wrap">
+          {/* 首页常驻挂载：切页只隐藏不卸载，启动检查/补全/进度弹窗状态在页面切换期间不丢失。 */}
+          <div ref={homeRef} className="page-wrap" hidden={page !== "home"}>
             <ErrorBoundary>
-              {page === "home" && (
-                <HomePage
-                  onToast={showToast}
-                  onLaunched={startGame}
-                  onNavigate={navigate}
-                  accounts={accountList}
-                  activeAccountId={activeAccountId}
-                  onSelectAccount={switchAccount}
-                />
-              )}
+              <HomePage
+                onToast={showToast}
+                onLaunched={startGame}
+                onNavigate={navigate}
+                accounts={accountList}
+                activeAccountId={activeAccountId}
+                onSelectAccount={switchAccount}
+                accountsLoaded={accountsLoaded}
+                running={running}
+              />
+            </ErrorBoundary>
+          </div>
+          <div
+            ref={contentRef}
+            key={`${page}-${navNonce}`}
+            className="page-wrap"
+            hidden={page === "home"}
+          >
+            <ErrorBoundary>
               {page === "running" && (
                 <RunningPage
                   games={running}
@@ -453,7 +504,11 @@ export default function App() {
                 />
               )}
               {page === "account" && (
-                <AccountPage onToast={showToast} onBack={goHome} />
+                <AccountPage
+                  onToast={showToast}
+                  onBack={goHome}
+                  onOpenSettings={() => navigate("settings", "settings/launcher")}
+                />
               )}
               {page === "settings" && (
                 <SettingsPage

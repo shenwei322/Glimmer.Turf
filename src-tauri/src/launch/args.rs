@@ -204,7 +204,14 @@ pub(crate) fn build(
         ),
         ("${max_memory}", memory.to_string()),
         ("${authlib_injector_param}", String::new()),
-        ("${clientid}", String::new()),
+        (
+            "${clientid}",
+            if account.account_type == "微软账户" {
+                settings.microsoft_app_id().unwrap_or_default().to_owned()
+            } else {
+                String::new()
+            },
+        ),
         ("${auth_xuid}", String::new()),
         ("${path}", logging_path),
     ];
@@ -954,6 +961,38 @@ mod tests {
                 .any(|entry| entry.replace('\\', "/") == expected),
             "{value}"
         );
+    }
+
+    #[test]
+    fn microsoft_launch_uses_configured_application_and_game_token() {
+        let patch = fixture(
+            serde_json::json!({
+                "mainClass": "net.minecraft.client.main.Main",
+                "arguments": {
+                    "game": ["--clientId", "${clientid}", "--userType", "${user_type}", "--accessToken", "${auth_access_token}"]
+                },
+                "libraries": []
+            }),
+            "release",
+            "release",
+            false,
+        );
+        let settings = Settings {
+            microsoft_client_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+            ..Settings::default()
+        };
+        let mut account = crate::account::active(&crate::account::AccountStore::default());
+        account.account_type = "微软账户".to_owned();
+        account.access_token = "test-game".to_owned();
+        let args = build(&patch, &settings, &account).unwrap();
+        assert!(args.ends_with(&[
+            "--clientId".to_owned(),
+            settings.microsoft_client_id,
+            "--userType".to_owned(),
+            "msa".to_owned(),
+            "--accessToken".to_owned(),
+            "test-game".to_owned(),
+        ]));
     }
 
     #[test]

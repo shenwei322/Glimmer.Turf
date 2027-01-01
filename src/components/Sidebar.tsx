@@ -5,6 +5,7 @@ import type { RunningGame } from "../data";
 import { InstanceIcon } from "./InstanceIcon";
 import { PixelAvatar } from "./PixelAvatar";
 import type { PageId } from "../types";
+import { useDownloadTasks } from "../lib/downloadTasks";
 
 interface NavEntry {
   id: PageId;
@@ -54,6 +55,12 @@ export function Sidebar({
   const chevRef = useRef<HTMLSpanElement>(null);
   const runningRef = useRef<HTMLButtonElement>(null);
   const firstRun = useRef(true);
+  const lastCollapsed = useRef(collapsed);
+  const previousRunning = useRef(runningCount);
+  const tasks = useDownloadTasks();
+  const activeDownloads = tasks.filter(
+    (task) => task.status === "downloading" || task.status === "paused" || task.status === "queued"
+  ).length;
 
   useLayoutEffect(() => {
     const root = rootRef.current;
@@ -69,8 +76,10 @@ export function Sidebar({
     // 折叠态靠 justify-content 居中品牌图标，左边距必须归零，否则会偏右。
     const brandPad = collapsed ? 0 : 7;
 
-    if (firstRun.current) {
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (firstRun.current || lastCollapsed.current === collapsed || reduced) {
       firstRun.current = false;
+      lastCollapsed.current = collapsed;
       gsap.set(root, { width });
       gsap.set(navItems, { paddingLeft: navPad });
       gsap.set(brand, { paddingLeft: brandPad });
@@ -78,6 +87,7 @@ export function Sidebar({
       gsap.set(chev, { rotate: collapsed ? 0 : 180 });
       return;
     }
+    lastCollapsed.current = collapsed;
 
     const timeline = gsap.timeline({ defaults: { ease: "power3.inOut" } });
     timeline
@@ -107,6 +117,15 @@ export function Sidebar({
 
     gsap.killTweensOf(element);
     if (runningCount === 0) return;
+    const wasRunning = previousRunning.current > 0;
+    previousRunning.current = runningCount;
+    if (
+      wasRunning ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      gsap.set(element, { clearProps: "transform,opacity" });
+      return;
+    }
 
     const enter = gsap.fromTo(
       element,
@@ -120,7 +139,11 @@ export function Sidebar({
   }, [runningCount]);
 
   return (
-    <aside className={`sidebar${collapsed ? " is-collapsed" : ""}`} ref={rootRef}>
+    <aside
+      className={`sidebar${collapsed ? " is-collapsed" : ""}`}
+      ref={rootRef}
+      aria-label="主导航"
+    >
       <div className="brand" ref={brandRef}>
         <span className="brand-mark">
           <img src="/glimmer-icon.png" alt="" width={40} height={40} />
@@ -132,22 +155,35 @@ export function Sidebar({
       </div>
 
       <nav className="nav">
-        {NAV.map(({ id, label, Icon }, index) => (
-          <button
-            key={id}
-            type="button"
-            className={`nav-item${page === id ? " active" : ""}`}
-            onClick={() => onNavigate(id)}
-            title={`${label}（Alt+${index + 1}）`}
-            aria-keyshortcuts={`Alt+${index + 1}`}
-            aria-current={page === id ? "page" : undefined}
-          >
-            <Icon size={18} />
-            <span className="nav-label" data-label>
-              {label}
-            </span>
-          </button>
-        ))}
+        {NAV.map(({ id, label, Icon }, index) => {
+          const downloadCount = id === "download" ? activeDownloads : 0;
+          const shortcut = `Alt+${index + 1}`;
+          const accessibleLabel = `${label}${
+            downloadCount > 0 ? `，${downloadCount} 个下载任务` : ""
+          }（${shortcut}）`;
+          return (
+            <button
+              key={id}
+              type="button"
+              className={`nav-item${page === id ? " active" : ""}`}
+              onClick={() => onNavigate(id)}
+              title={accessibleLabel}
+              aria-label={accessibleLabel}
+              aria-keyshortcuts={shortcut}
+              aria-current={page === id ? "page" : undefined}
+            >
+              <Icon size={18} />
+              <span className="nav-label" data-label>
+                {label}
+              </span>
+              {downloadCount > 0 && (
+                <span className="nav-badge" aria-hidden="true">
+                  {downloadCount > 99 ? "99+" : downloadCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </nav>
 
       <div className="sidebar-bottom">
@@ -176,7 +212,7 @@ export function Sidebar({
           )}
           <span className="running-text">
             <strong>运行中</strong>
-            <span>{runningLabel}</span>
+            <span data-label>{runningLabel}</span>
           </span>
         </button>
 
@@ -201,6 +237,7 @@ export function Sidebar({
           onClick={onToggle}
           aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
           title={collapsed ? "展开侧边栏" : "收起侧边栏"}
+          aria-expanded={!collapsed}
         >
           <span ref={chevRef} style={{ display: "grid", placeItems: "center" }}>
             <ChevronRight size={17} />

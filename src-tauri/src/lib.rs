@@ -137,6 +137,7 @@ pub struct AppState {
     pub tasks: Arc<Mutex<HashMap<String, Arc<download::TaskHandle>>>>,
     pub cache: Arc<Mutex<Option<download::ManifestCache>>>,
     pub accounts: Arc<Mutex<account::AccountStore>>,
+    pub microsoft_login: account::MicrosoftLogin,
     pub game: launch::GameState,
     pub launching: Arc<Mutex<HashSet<String>>>,
 }
@@ -151,6 +152,7 @@ impl AppState {
             tasks: Arc::new(Mutex::new(HashMap::new())),
             cache: Arc::new(Mutex::new(None)),
             accounts: Arc::new(Mutex::new(account::load())),
+            microsoft_login: account::MicrosoftLogin::default(),
             game: Arc::new(Mutex::new(Vec::new())),
             launching: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -260,6 +262,7 @@ pub fn run() {
             commands::add_authlib_account,
             commands::start_microsoft_login,
             commands::finish_microsoft_login,
+            commands::cancel_microsoft_login,
             commands::instance_overview,
             commands::instance_resources,
             commands::resource_install_dir,

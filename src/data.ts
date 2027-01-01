@@ -11,7 +11,7 @@ export const loaderLabel: Record<Loader, string> = {
 export interface Account {
   id: string;
   name: string;
-  type: "微软账户" | "离线账户";
+  type: "微软账户" | "离线账户" | "第三方账户";
   uuid: string;
   tone: number;
   active?: boolean;

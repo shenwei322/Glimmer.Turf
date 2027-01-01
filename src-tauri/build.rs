@@ -17,6 +17,7 @@ fn build_hash() -> String {
 fn main() {
     println!("cargo:rustc-env=GLIMMER_BUILD_HASH={}", build_hash());
     println!("cargo:rerun-if-changed=../.git/HEAD");
+    println!("cargo:rerun-if-env-changed=GLIMMER_MICROSOFT_CLIENT_ID");
     #[cfg(target_os = "windows")]
     embed_manifest();
     // 清单由 embed_manifest 统一写入所有目标；保留 tauri-build 的图标与版本资源，

@@ -390,6 +390,9 @@ pub fn launcher_layout() -> settings::Layout {
 #[tauri::command]
 pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> Result<Settings, String> {
     let sanitized = settings.sanitized();
+    if !sanitized.microsoft_client_id.is_empty() {
+        sanitized.microsoft_app_id()?;
+    }
     settings::save(&sanitized)?;
     *state
         .settings
@@ -559,7 +562,7 @@ pub async fn start_game(
     let settings = settings_of(&state);
     let http = state.http.clone();
     let accounts = state.accounts.clone();
-    let account = account::ensure_active_live(&http, &accounts).await?;
+    let account = account::ensure_active_live(&http, &accounts, &settings).await?;
     let status = launch::launch(&app, &state.game, &settings, &account, &version_id)?;
     let _ = app.emit("game://status", &status);
     Ok(status)
@@ -660,20 +663,27 @@ pub async fn add_authlib_account(
 
 #[tauri::command]
 pub async fn start_microsoft_login(state: State<'_, AppState>) -> Result<DeviceCode, String> {
-    account::start_device(&state.http).await
+    let settings = settings_of(&state);
+    state
+        .microsoft_login
+        .start(&state.http, settings.microsoft_app_id()?)
+        .await
 }
 
 #[tauri::command]
 pub async fn finish_microsoft_login(
     state: State<'_, AppState>,
-    device: DeviceCode,
+    session_id: String,
 ) -> Result<AccountInfo, String> {
-    let record = account::finish_device_account(&state.http, &device).await?;
-    let mut store = state
-        .accounts
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    account::merge_device_account(&mut store, record)
+    state
+        .microsoft_login
+        .finish(&state.http, &session_id, &state.accounts)
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_microsoft_login(state: State<'_, AppState>, session_id: String) {
+    state.microsoft_login.cancel(&session_id);
 }
 
 #[tauri::command]

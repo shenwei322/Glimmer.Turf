@@ -42,6 +42,7 @@ pub struct Settings {
     pub proxy_url: String,
     /// CurseForge 官方 API 需要 key，留空时资源搜索只走 Modrinth。
     pub curseforge_api_key: String,
+    pub microsoft_client_id: String,
     /// 新安装实例是否使用独立游戏目录，安装入口不再单独询问。
     pub isolated: bool,
     /// 自建更新服务的根地址，例如 http://192.168.184.100:8090。
@@ -72,6 +73,7 @@ impl Default for Settings {
             proxy_mode: "auto".to_owned(),
             proxy_url: String::new(),
             curseforge_api_key: String::new(),
+            microsoft_client_id: String::new(),
             isolated: true,
             update_url: DEFAULT_UPDATE_URL.to_owned(),
         }
@@ -79,6 +81,34 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn microsoft_app_id(&self) -> Result<&str, String> {
+        let id = self.microsoft_client_id.trim();
+        let id = if id.is_empty() {
+            option_env!("GLIMMER_MICROSOFT_CLIENT_ID")
+                .unwrap_or_default()
+                .trim()
+        } else {
+            id
+        };
+        if id.is_empty() {
+            return Err(
+                "请先在「设置 → 启动器设置」填写微软登录应用 ID，注册步骤见 README。".to_owned(),
+            );
+        }
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+            || id.bytes().all(|byte| matches!(byte, b'0' | b'-'))
+        {
+            return Err(
+                "微软登录应用 ID 格式无效，请填写应用程序（客户端）ID，不要填写密钥。".to_owned(),
+            );
+        }
+        Ok(id)
+    }
+
     /// 三层设置：全局预设 + 实例覆盖 = 只读 Effective。
     ///
     /// 覆盖只作用于明确给出的字段；内存覆盖会关闭 `memory_auto`，否则自动分配会把
@@ -164,6 +194,7 @@ impl Settings {
         }
         self.proxy_url = self.proxy_url.trim().chars().take(200).collect();
         self.curseforge_api_key = self.curseforge_api_key.trim().chars().take(200).collect();
+        self.microsoft_client_id = self.microsoft_client_id.trim().to_ascii_lowercase();
         // 更新入口固定为正式服务，避免客户端被改到失效或第三方地址。
         self.update_url = DEFAULT_UPDATE_URL.to_owned();
         self
@@ -296,6 +327,38 @@ pub fn save(settings: &Settings) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn microsoft_application_id_is_optional_and_validated() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.microsoft_client_id.is_empty());
+        for invalid in [
+            "invalid",
+            "00000000-0000-0000-0000-000000000000",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            settings.microsoft_client_id = invalid.to_owned();
+            assert!(settings.microsoft_app_id().is_err());
+        }
+        settings.microsoft_client_id = "  AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE  ".to_owned();
+        let settings = settings.sanitized();
+        assert_eq!(
+            settings.microsoft_app_id().unwrap(),
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+    }
+
+    #[test]
+    fn compiled_microsoft_application_id_is_used_as_fallback() {
+        let Some(id) = option_env!("GLIMMER_MICROSOFT_CLIENT_ID")
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let settings = Settings::default();
+        assert_eq!(settings.microsoft_app_id().unwrap(), id);
+    }
 
     fn temp_root() -> PathBuf {
         let stamp = SystemTime::now()

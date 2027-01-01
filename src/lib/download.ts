@@ -83,6 +83,7 @@ export interface LauncherSettings {
   proxyMode: ProxyMode;
   proxyUrl: string;
   curseforgeApiKey: string;
+  microsoftClientId: string;
   isolated: boolean;
   updateUrl: string;
 }
@@ -228,11 +229,10 @@ export interface AccountInfo {
 }
 
 export interface DeviceCode {
+  sessionId: string;
   userCode: string;
   verificationUri: string;
-  deviceCode: string;
   expiresIn: number;
-  interval: number;
 }
 
 export interface ResourceFile {
@@ -438,8 +438,11 @@ export const downloadApi = {
   startMicrosoftLogin() {
     return invoke<DeviceCode>("start_microsoft_login");
   },
-  finishMicrosoftLogin(device: DeviceCode) {
-    return invoke<AccountInfo>("finish_microsoft_login", { device });
+  finishMicrosoftLogin(sessionId: string) {
+    return invoke<AccountInfo>("finish_microsoft_login", { sessionId });
+  },
+  cancelMicrosoftLogin(sessionId: string) {
+    return invoke<void>("cancel_microsoft_login", { sessionId });
   },
   instanceOverview(versionId: string) {
     return invoke<InstanceOverview>("instance_overview", { versionId });

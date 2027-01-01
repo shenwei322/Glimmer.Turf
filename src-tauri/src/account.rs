@@ -2,18 +2,19 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(target_os = "windows")]
 use std::fmt::Write as _;
 
 use md5::{Digest, Md5};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const CLIENT_ID: &str = "00000000402b5328";
-const LOGIN_BASE: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0";
+mod microsoft;
+pub use microsoft::{DeviceCode, MicrosoftLogin};
+
 const SECRET_PREFIX: &str = "dpapi:v1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,16 +79,6 @@ pub struct AccountList {
     pub active_id: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeviceCode {
-    pub user_code: String,
-    pub verification_uri: String,
-    pub device_code: String,
-    pub expires_in: u64,
-    pub interval: u64,
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchAccount {
@@ -97,13 +88,6 @@ pub struct LaunchAccount {
     pub account_type: String,
     /// 第三方 Yggdrasil 服务根地址；非空时启动注入 authlib-injector。
     pub server: String,
-}
-
-#[derive(Clone, Deserialize)]
-struct TokenResponse {
-    access_token: String,
-    expires_in: u64,
-    refresh_token: Option<String>,
 }
 
 fn now() -> u64 {
@@ -719,213 +703,6 @@ pub fn merge_authlib(
     Ok(info)
 }
 
-async fn json_request<T: DeserializeOwned>(
-    response: reqwest::Response,
-    label: &str,
-) -> Result<T, String> {
-    let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| format!("{label}读取失败：{error}"))?;
-    if !status.is_success() {
-        let detail = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|value| {
-                value["error_description"]
-                    .as_str()
-                    .or_else(|| value["error"].as_str())
-                    .or_else(|| value["errorMessage"].as_str())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| text.chars().take(240).collect());
-        return Err(format!("{label}失败（HTTP {status}）：{detail}"));
-    }
-    serde_json::from_str(&text).map_err(|error| format!("{label}响应格式错误：{error}"))
-}
-
-pub async fn start_device(http: &reqwest::Client) -> Result<DeviceCode, String> {
-    #[derive(Deserialize)]
-    struct Response {
-        user_code: String,
-        verification_uri: String,
-        device_code: String,
-        expires_in: u64,
-        interval: u64,
-    }
-    let response: Response = json_request(
-        http.post(format!("{LOGIN_BASE}/devicecode"))
-            .form(&[
-                ("client_id", CLIENT_ID),
-                ("scope", "XboxLive.signin offline_access"),
-            ])
-            .send()
-            .await
-            .map_err(|error| format!("请求微软登录失败：{error}"))?,
-        "请求微软登录",
-    )
-    .await?;
-    Ok(DeviceCode {
-        user_code: response.user_code,
-        verification_uri: response.verification_uri,
-        device_code: response.device_code,
-        expires_in: response.expires_in,
-        interval: response.interval.max(1),
-    })
-}
-
-async fn token(http: &reqwest::Client, form: &[(&str, &str)]) -> Result<TokenResponse, String> {
-    json_request(
-        http.post(format!("{LOGIN_BASE}/token"))
-            .form(form)
-            .send()
-            .await
-            .map_err(|error| format!("微软令牌请求失败：{error}"))?,
-        "微软令牌",
-    )
-    .await
-}
-
-async fn finish_device(
-    http: &reqwest::Client,
-    device_code: &str,
-    interval: u64,
-    expires_in: u64,
-) -> Result<MicrosoftAccount, String> {
-    let started = now();
-    let mut delay = interval.max(1);
-    loop {
-        if now().saturating_sub(started) >= expires_in {
-            return Err("登录已超时，请重新获取验证码".to_owned());
-        }
-        tokio::time::sleep(Duration::from_secs(delay)).await;
-        let response = http
-            .post(format!("{LOGIN_BASE}/token"))
-            .form(&[
-                ("client_id", CLIENT_ID),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ("device_code", device_code),
-            ])
-            .send()
-            .await
-            .map_err(|error| format!("等待微软授权失败：{error}"))?;
-        let text = response
-            .text()
-            .await
-            .map_err(|error| format!("读取授权结果失败：{error}"))?;
-        if let Ok(token) = serde_json::from_str::<TokenResponse>(&text) {
-            return microsoft_account(http, token).await;
-        }
-        let error = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|value| value["error"].as_str().map(str::to_owned))
-            .unwrap_or_default();
-        match error.as_str() {
-            "authorization_pending" => {}
-            "slow_down" => delay += 5,
-            "authorization_declined" => return Err("已取消微软授权".to_owned()),
-            "expired_token" => return Err("登录验证码已过期".to_owned()),
-            _ => return Err(format!("微软授权失败：{error}")),
-        }
-    }
-}
-
-struct MicrosoftAccount {
-    info: AccountInfo,
-    access_token: String,
-    refresh_token: String,
-}
-
-async fn microsoft_account(
-    http: &reqwest::Client,
-    token: TokenResponse,
-) -> Result<MicrosoftAccount, String> {
-    let xbox: Value = json_request(
-        http.post("https://user.auth.xboxlive.com/user/authenticate")
-            .json(&serde_json::json!({
-                "Properties": {
-                    "AuthMethod": "RPS",
-                    "SiteName": "user.auth.xboxlive.com",
-                    "RpsTicket": format!("d={}", token.access_token)
-                },
-                "RelyingParty": "http://auth.xboxlive.com",
-                "TokenType": "JWT"
-            }))
-            .send()
-            .await
-            .map_err(|error| format!("Xbox Live 登录失败：{error}"))?,
-        "Xbox Live 登录",
-    )
-    .await?;
-    let xbox_token = xbox["Token"].as_str().ok_or("Xbox Live 未返回令牌")?;
-    let xsts: Value = json_request(
-        http.post("https://xsts.auth.xboxlive.com/xsts/authorize")
-            .json(&serde_json::json!({
-                "Properties": { "SandboxId": "RETAIL", "UserTokens": [xbox_token] },
-                "RelyingParty": "rp://api.minecraftservices.com/",
-                "TokenType": "JWT"
-            }))
-            .send()
-            .await
-            .map_err(|error| format!("Xbox XSTS 验证失败：{error}"))?,
-        "Xbox XSTS 验证",
-    )
-    .await?;
-    let xsts_token = xsts["Token"].as_str().ok_or("XSTS 未返回令牌")?;
-    let uhs = xsts["DisplayClaims"]["xui"][0]["uhs"]
-        .as_str()
-        .ok_or("XSTS 未返回用户标识")?;
-    let minecraft: Value = json_request(
-        http.post("https://api.minecraftservices.com/authentication/login_with_xbox")
-            .json(&serde_json::json!({ "identityToken": format!("XBL3.0 x={uhs};{xsts_token}") }))
-            .send()
-            .await
-            .map_err(|error| format!("Minecraft 登录失败：{error}"))?,
-        "Minecraft 登录",
-    )
-    .await?;
-    let access_token = minecraft["access_token"]
-        .as_str()
-        .ok_or("Minecraft 未返回访问令牌")?
-        .to_owned();
-    let profile: Value = json_request(
-        http.get("https://api.minecraftservices.com/minecraft/profile")
-            .bearer_auth(&access_token)
-            .send()
-            .await
-            .map_err(|error| format!("读取正版档案失败：{error}"))?,
-        "读取正版档案",
-    )
-    .await?;
-    let username = profile["name"]
-        .as_str()
-        .ok_or("该账户没有 Minecraft 档案")?;
-    let uuid = profile["id"].as_str().ok_or("正版档案缺少 UUID")?;
-    let uuid = if uuid.len() == 32 {
-        format!(
-            "{}-{}-{}-{}-{}",
-            &uuid[0..8],
-            &uuid[8..12],
-            &uuid[12..16],
-            &uuid[16..20],
-            &uuid[20..32]
-        )
-    } else {
-        uuid.to_owned()
-    };
-    Ok(MicrosoftAccount {
-        info: AccountInfo {
-            id: format!("microsoft:{uuid}"),
-            username: username.to_owned(),
-            uuid,
-            account_type: "微软账户".to_owned(),
-            expires_at: now() + token.expires_in,
-        },
-        access_token,
-        refresh_token: token.refresh_token.unwrap_or_default(),
-    })
-}
-
 enum ActivePlan {
     Ready(LaunchAccount),
     Refresh {
@@ -1023,6 +800,7 @@ fn merge_refresh_token(store: &mut AccountStore, target_id: &str, refresh_token:
 pub async fn ensure_active_live(
     http: &reqwest::Client,
     accounts: &Arc<Mutex<AccountStore>>,
+    settings: &crate::settings::Settings,
 ) -> Result<LaunchAccount, String> {
     for _ in 0..4 {
         let plan = {
@@ -1036,16 +814,10 @@ pub async fn ensure_active_live(
                 refresh_token,
             } => (target_id, refresh_token),
         };
-        let token = token(
-            http,
-            &[
-                ("client_id", CLIENT_ID),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", &refresh_token),
-                ("scope", "XboxLive.signin offline_access"),
-            ],
-        )
-        .await?;
+        let services = microsoft::Services::default();
+        let token = services
+            .refresh(http, settings.microsoft_app_id()?, &refresh_token)
+            .await?;
         let next_refresh = rotated_refresh_token(&refresh_token, token.refresh_token.as_deref());
         if next_refresh != refresh_token {
             let mut store = accounts.lock().unwrap_or_else(|error| error.into_inner());
@@ -1053,12 +825,10 @@ pub async fn ensure_active_live(
                 save(&store)?;
             }
         }
-        let refreshed = microsoft_account(http, token).await?;
-        let next_refresh = if refreshed.refresh_token.is_empty() {
-            next_refresh
-        } else {
-            refreshed.refresh_token
-        };
+        let refreshed = services.account(http, token).await?;
+        if refreshed.info.id != target_id {
+            return Err("微软授权与本地 Minecraft 档案不匹配，请重新登录".to_owned());
+        }
         let mut store = accounts.lock().unwrap_or_else(|error| error.into_inner());
         if merge_refreshed_tokens(
             &mut store,
@@ -1073,26 +843,6 @@ pub async fn ensure_active_live(
     Err("账户状态在启动前持续变化，请重试".to_owned())
 }
 
-/// 等待微软设备码授权；网络阶段不持有账户锁，授权成功后只提交一条新记录。
-pub async fn finish_device_account(
-    http: &reqwest::Client,
-    device: &DeviceCode,
-) -> Result<AccountRecord, String> {
-    let pending = finish_device(
-        http,
-        &device.device_code,
-        device.interval,
-        device.expires_in,
-    )
-    .await?;
-    Ok(AccountRecord {
-        info: pending.info,
-        access_token: pending.access_token,
-        refresh_token: pending.refresh_token,
-        ..AccountRecord::default()
-    })
-}
-
 /// 将设备码登录结果并入最新账户表；登录期间新增或切换的其他账户不会被旧快照覆盖。
 fn apply_device_account(store: &mut AccountStore, record: AccountRecord) -> AccountInfo {
     let info = record.info.clone();
@@ -1102,12 +852,15 @@ fn apply_device_account(store: &mut AccountStore, record: AccountRecord) -> Acco
     info
 }
 
-pub fn merge_device_account(
+fn merge_device_account(
     store: &mut AccountStore,
     record: AccountRecord,
+    path: &Path,
 ) -> Result<AccountInfo, String> {
-    let info = apply_device_account(store, record);
-    save(store)?;
+    let mut next = store.clone();
+    let info = apply_device_account(&mut next, record);
+    save_to_path(path, &next)?;
+    *store = next;
     Ok(info)
 }
 
@@ -1184,7 +937,7 @@ mod tests {
     async fn authlib_account_launches_without_microsoft_refresh() {
         let http = reqwest::Client::new();
         let accounts = Arc::new(Mutex::new(authlib_store("yggdrasil-access-token")));
-        let account = ensure_active_live(&http, &accounts)
+        let account = ensure_active_live(&http, &accounts, &crate::settings::Settings::default())
             .await
             .expect("third-party account should not enter Microsoft refresh");
         assert_eq!(account.account_type, "第三方账户");
@@ -1196,7 +949,7 @@ mod tests {
     async fn authlib_account_without_token_reports_third_party_expiry() {
         let http = reqwest::Client::new();
         let accounts = Arc::new(Mutex::new(authlib_store("")));
-        let error = ensure_active_live(&http, &accounts)
+        let error = ensure_active_live(&http, &accounts, &crate::settings::Settings::default())
             .await
             .expect_err("empty third-party token should be rejected");
         assert!(error.contains("第三方账户"));

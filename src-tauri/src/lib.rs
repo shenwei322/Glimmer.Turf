@@ -193,23 +193,24 @@ fn apply_rounded_corners(window: &tauri::WebviewWindow) {
     }
 
     if let Ok(hwnd) = window.hwnd() {
-        // DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
-        let preference: i32 = 2;
-        // DWMWA_BORDER_COLOR = 34, DWMWA_COLOR_NONE = 0xFFFFFFFE
-        let border: u32 = 0xFFFF_FFFE;
+        // 无边框窗口保留 DWM 非客户区渲染，让系统按窗口状态绘制边缘和阴影。
+        const DWMWA_NCRENDERING_POLICY: u32 = 2;
+        const DWMNCRP_ENABLED: i32 = 2;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_ROUND: i32 = 2;
 
         unsafe {
             DwmSetWindowAttribute(
                 hwnd.0 as isize,
-                33,
-                &preference as *const i32 as *const c_void,
+                DWMWA_NCRENDERING_POLICY,
+                &DWMNCRP_ENABLED as *const i32 as *const c_void,
                 std::mem::size_of::<i32>() as u32,
             );
             DwmSetWindowAttribute(
                 hwnd.0 as isize,
-                34,
-                &border as *const u32 as *const c_void,
-                std::mem::size_of::<u32>() as u32,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &DWMWCP_ROUND as *const i32 as *const c_void,
+                std::mem::size_of::<i32>() as u32,
             );
         }
     }

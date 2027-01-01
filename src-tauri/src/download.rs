@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
@@ -77,6 +78,7 @@ pub struct InstalledVersion {
     /// 实例对应的 Minecraft 版本；社区资源按它筛选可用版本。
     pub game_version: String,
     pub loader: String,
+    pub loader_version: Option<String>,
     pub has_jar: bool,
     pub modified: u64,
     /// 整合包资源图标；无图标时为 null。
@@ -2419,7 +2421,10 @@ pub fn installed_versions(game_dir: &Path) -> Vec<InstalledVersion> {
             .as_ref()
             .map(|value| loader_of(game_dir, &id, value))
             .unwrap_or_else(|| "原版".to_owned());
-        let game_version = game_version_of(&id, json.as_ref());
+        let loader_version = json
+            .as_ref()
+            .and_then(|value| loader_version_of(&versions_dir, &id, value));
+        let game_version = game_version_of(&versions_dir, &id, json.as_ref());
         let icon_url = std::fs::read_to_string(entry.path().join("turf.json"))
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -2433,6 +2438,7 @@ pub fn installed_versions(game_dir: &Path) -> Vec<InstalledVersion> {
             id,
             game_version,
             loader,
+            loader_version,
             has_jar,
             modified,
             icon_url,
@@ -2442,8 +2448,10 @@ pub fn installed_versions(game_dir: &Path) -> Vec<InstalledVersion> {
     list
 }
 
-/// 实例 json 里能读出的 Minecraft 版本号。
-fn game_version_of(id: &str, json: Option<&serde_json::Value>) -> String {
+const MAX_INHERIT_DEPTH: usize = 4;
+
+/// 沿 inheritsFrom 链解析 Minecraft 版本；无法解析时回退到原有的名称提取规则。
+fn game_version_of(versions_dir: &Path, id: &str, json: Option<&serde_json::Value>) -> String {
     let candidate = json
         .and_then(|value| {
             value
@@ -2452,12 +2460,44 @@ fn game_version_of(id: &str, json: Option<&serde_json::Value>) -> String {
                 .and_then(|value| value.as_str())
         })
         .unwrap_or(id);
-    if is_version_number(candidate) {
-        return candidate.to_owned();
+    if let Some(resolved) = json.and_then(|value| {
+        let mut visited = HashSet::from([id.to_owned()]);
+        resolved_game_version(versions_dir, value, &mut visited, 0)
+    }) {
+        return resolved;
     }
     version_token(id)
         .or_else(|| version_token(candidate))
         .unwrap_or_else(|| candidate.to_owned())
+}
+
+fn resolved_game_version(
+    versions_dir: &Path,
+    json: &serde_json::Value,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> Option<String> {
+    if let Some(parent) = json.get("inheritsFrom").and_then(serde_json::Value::as_str) {
+        if is_version_number(parent) {
+            return Some(parent.to_owned());
+        }
+        if depth + 1 >= MAX_INHERIT_DEPTH
+            || parent.contains('/')
+            || parent.contains('\\')
+            || !visited.insert(parent.to_owned())
+        {
+            return None;
+        }
+        let text =
+            std::fs::read_to_string(versions_dir.join(parent).join(format!("{parent}.json")))
+                .ok()?;
+        let parent_json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        return resolved_game_version(versions_dir, &parent_json, visited, depth + 1);
+    }
+    json.get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| is_version_number(value))
+        .map(str::to_owned)
 }
 
 /// 从 `fabric-loader-0.16.9-1.20.1`、`我的世界 1.20.1` 这类串里取最后一段版本号。
@@ -2554,6 +2594,128 @@ pub(crate) fn loader_of(game_dir: &Path, id: &str, json: &serde_json::Value) -> 
     }
 }
 
+#[derive(Clone, Copy)]
+enum LoaderFamily {
+    OptiFine,
+    LiteLoader,
+    NeoForge,
+    Fabric,
+    Quilt,
+    Forge,
+}
+
+fn loader_version_of(versions_dir: &Path, id: &str, json: &serde_json::Value) -> Option<String> {
+    let mut optifine = None;
+    let mut liteloader = None;
+    let mut neoforge = None;
+    let mut fabric = None;
+    let mut quilt = None;
+    let mut forge = None;
+    let mut current = json.clone();
+    let mut visited = HashSet::from([id.to_owned()]);
+    for _ in 0..MAX_INHERIT_DEPTH {
+        if let Some(libraries) = current
+            .get("libraries")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in libraries {
+                let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let Some((family, version)) = loader_library(name) else {
+                    continue;
+                };
+                let slot = match family {
+                    LoaderFamily::OptiFine => &mut optifine,
+                    LoaderFamily::LiteLoader => &mut liteloader,
+                    LoaderFamily::NeoForge => &mut neoforge,
+                    LoaderFamily::Fabric => &mut fabric,
+                    LoaderFamily::Quilt => &mut quilt,
+                    LoaderFamily::Forge => &mut forge,
+                };
+                if slot.is_none() {
+                    *slot = Some(version);
+                }
+            }
+        }
+        let Some(parent) = current
+            .get("inheritsFrom")
+            .and_then(serde_json::Value::as_str)
+        else {
+            break;
+        };
+        if parent.contains('/') || parent.contains('\\') || !visited.insert(parent.to_owned()) {
+            break;
+        }
+        let parent_path = versions_dir.join(parent).join(format!("{parent}.json"));
+        let Ok(text) = std::fs::read_to_string(parent_path) else {
+            break;
+        };
+        let Ok(parent_json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            break;
+        };
+        current = parent_json;
+    }
+    optifine
+        .or(liteloader)
+        .or(neoforge)
+        .or(fabric)
+        .or(quilt)
+        .or(forge)
+}
+
+fn loader_library(name: &str) -> Option<(LoaderFamily, String)> {
+    let coordinate = name.split('@').next()?;
+    let mut parts = coordinate.split(':');
+    let group = parts.next()?;
+    let artifact = parts.next()?;
+    let version = parts.next()?.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let group = group.to_ascii_lowercase();
+    let artifact = artifact.to_ascii_lowercase();
+    match (group.as_str(), artifact.as_str()) {
+        ("net.minecraftforge", "forge") => {
+            forge_loader_version(version).map(|version| (LoaderFamily::Forge, version))
+        }
+        ("net.neoforged", "neoforge") => Some((LoaderFamily::NeoForge, version.to_owned())),
+        ("net.neoforged", "forge") => {
+            forge_loader_version(version).map(|version| (LoaderFamily::NeoForge, version))
+        }
+        ("net.fabricmc", "fabric-loader") => Some((LoaderFamily::Fabric, version.to_owned())),
+        ("org.quiltmc", "quilt-loader") => Some((LoaderFamily::Quilt, version.to_owned())),
+        ("com.mumfrey", "liteloader") => Some((LoaderFamily::LiteLoader, version.to_owned())),
+        _ if group.contains("optifine") || artifact.contains("optifine") => {
+            Some((LoaderFamily::OptiFine, version.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn forge_loader_version(version: &str) -> Option<String> {
+    if let Some((minecraft, loader)) = version.split_once('-') {
+        if is_version_number(minecraft)
+            && loader
+                .as_bytes()
+                .first()
+                .is_some_and(|byte| byte.is_ascii_digit())
+        {
+            return Some(loader.to_owned());
+        }
+        return None;
+    }
+    if version
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        Some(version.to_owned())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2584,19 +2746,125 @@ mod tests {
 
     #[test]
     fn game_version_of_prefers_parent_release() {
+        let versions_dir = Path::new(".");
         let forge = serde_json::json!({ "id": "1.20.1-forge-47.2.0", "inheritsFrom": "1.20.1" });
-        assert_eq!(game_version_of("我的世界", Some(&forge)), "1.20.1");
-
-        let vanilla = serde_json::json!({ "id": "1.21.4" });
-        assert_eq!(game_version_of("1.21.4", Some(&vanilla)), "1.21.4");
-
         assert_eq!(
-            game_version_of("fabric-loader-0.16.9-1.20.1", None),
+            game_version_of(versions_dir, "我的世界", Some(&forge)),
             "1.20.1"
         );
-        assert_eq!(game_version_of("1.20", None), "1.20");
+
+        let vanilla = serde_json::json!({ "id": "1.21.4" });
+        assert_eq!(
+            game_version_of(versions_dir, "1.21.4", Some(&vanilla)),
+            "1.21.4"
+        );
+
+        assert_eq!(
+            game_version_of(versions_dir, "fabric-loader-0.16.9-1.20.1", None),
+            "1.20.1"
+        );
+        assert_eq!(game_version_of(versions_dir, "1.20", None), "1.20");
         // 目录名里没有版本号时原样回传，不猜。
-        assert_eq!(game_version_of("我的世界", None), "我的世界");
+        assert_eq!(game_version_of(versions_dir, "我的世界", None), "我的世界");
+    }
+
+    #[test]
+    fn game_version_of_follows_inherits_chain() {
+        let root = temp_case_dir("game-version-chain");
+        let versions_dir = root.join("versions");
+        let forge_id = "1.12.2-forge-14.23.5.2860";
+        let forge = serde_json::json!({
+            "id": forge_id,
+            "inheritsFrom": "1.12.2",
+            "libraries": [{ "name": "net.minecraftforge:forge:1.12.2-14.23.5.2860" }]
+        });
+        let rlcraft = serde_json::json!({ "id": "RLCraft", "inheritsFrom": forge_id });
+        let pack = serde_json::json!({ "id": "我的整合包", "inheritsFrom": "RLCraft" });
+        write_version_json(&versions_dir, forge_id, &forge);
+        write_version_json(&versions_dir, "RLCraft", &rlcraft);
+        write_version_json(&versions_dir, "我的整合包", &pack);
+
+        assert_eq!(
+            game_version_of(&versions_dir, forge_id, Some(&forge)),
+            "1.12.2"
+        );
+        assert_eq!(
+            game_version_of(&versions_dir, "RLCraft", Some(&rlcraft)),
+            "1.12.2"
+        );
+        assert_eq!(
+            game_version_of(&versions_dir, "我的整合包", Some(&pack)),
+            "1.12.2"
+        );
+
+        let fabric = serde_json::json!({
+            "id": "26.1.2-fabric-0.20.1",
+            "inheritsFrom": "26.1.2"
+        });
+        assert_eq!(
+            game_version_of(&versions_dir, "26.1.2-fabric-0.20.1", Some(&fabric)),
+            "26.1.2"
+        );
+        let vanilla = serde_json::json!({ "id": "26.4" });
+        assert_eq!(
+            game_version_of(&versions_dir, "26.4", Some(&vanilla)),
+            "26.4"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn game_version_of_bounds_missing_parents_and_cycles() {
+        let root = temp_case_dir("game-version-guards");
+        let versions_dir = root.join("versions");
+
+        let missing =
+            serde_json::json!({ "id": "我的整合包", "inheritsFrom": "missing-pack-1.12.2" });
+        assert_eq!(
+            game_version_of(&versions_dir, "我的整合包", Some(&missing)),
+            "1.12.2"
+        );
+
+        let loop_a = serde_json::json!({ "id": "loop-a", "inheritsFrom": "loop-b" });
+        let loop_b = serde_json::json!({ "id": "loop-b", "inheritsFrom": "loop-a" });
+        write_version_json(&versions_dir, "loop-a", &loop_a);
+        write_version_json(&versions_dir, "loop-b", &loop_b);
+        assert_eq!(
+            game_version_of(&versions_dir, "loop-a", Some(&loop_a)),
+            "loop-b"
+        );
+
+        let self_loop = serde_json::json!({ "id": "self-loop", "inheritsFrom": "self-loop" });
+        assert_eq!(
+            game_version_of(&versions_dir, "self-loop", Some(&self_loop)),
+            "self-loop"
+        );
+
+        let custom = serde_json::json!({ "id": "生存服" });
+        assert_eq!(
+            game_version_of(&versions_dir, "生存服", Some(&custom)),
+            "生存服"
+        );
+        assert_eq!(game_version_of(&versions_dir, "生存服", None), "生存服");
+
+        let tail = serde_json::json!({ "id": "1.12.2" });
+        write_version_json(&versions_dir, "depth-tail", &tail);
+        let mut next = "depth-tail".to_owned();
+        let mut root_json = serde_json::Value::Null;
+        for index in (0..6).rev() {
+            let id = format!("depth-{index}");
+            let value = serde_json::json!({ "id": &id, "inheritsFrom": &next });
+            write_version_json(&versions_dir, &id, &value);
+            next = id;
+            if index == 0 {
+                root_json = value;
+            }
+        }
+        assert_eq!(
+            game_version_of(&versions_dir, "depth-0", Some(&root_json)),
+            "depth-1"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2665,11 +2933,192 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loader_version_of_reads_library_evidence_across_chain() {
+        let root = temp_case_dir("loader-version-chain");
+        let versions_dir = root.join("versions");
+        let forge_id = "1.12.2-forge-14.23.5.2860";
+        let forge = serde_json::json!({
+            "id": forge_id,
+            "inheritsFrom": "1.12.2",
+            "libraries": [{ "name": "net.minecraftforge:forge:1.12.2-14.23.5.2860" }]
+        });
+        let fabric_id = "26.1.2-fabric-0.20.1";
+        let fabric = serde_json::json!({
+            "id": fabric_id,
+            "inheritsFrom": "26.1.2",
+            "libraries": [
+                { "name": "net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7" },
+                { "name": "net.fabricmc:fabric-loader:0.20.1" }
+            ]
+        });
+        let rlcraft = serde_json::json!({ "id": "RLCraft", "inheritsFrom": forge_id });
+        write_version_json(&versions_dir, forge_id, &forge);
+        write_version_json(&versions_dir, fabric_id, &fabric);
+        write_version_json(&versions_dir, "RLCraft", &rlcraft);
+
+        assert_eq!(
+            loader_version_of(&versions_dir, forge_id, &forge).as_deref(),
+            Some("14.23.5.2860")
+        );
+        assert_eq!(
+            loader_version_of(&versions_dir, fabric_id, &fabric).as_deref(),
+            Some("0.20.1")
+        );
+        assert_eq!(
+            loader_version_of(&versions_dir, "RLCraft", &rlcraft).as_deref(),
+            Some("14.23.5.2860")
+        );
+        assert_eq!(loader_of(&root, "RLCraft", &rlcraft), "Forge");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loader_version_of_recognizes_other_loader_coordinates() {
+        let versions_dir = Path::new(".");
+        let cases = [
+            (
+                serde_json::json!({ "libraries": [{ "name": "net.neoforged:neoforge:21.1.72" }] }),
+                "21.1.72",
+            ),
+            (
+                serde_json::json!({
+                    "libraries": [{ "name": "net.neoforged:forge:1.20.1-47.1.106:universal" }]
+                }),
+                "47.1.106",
+            ),
+            (
+                serde_json::json!({ "libraries": [{ "name": "org.quiltmc:quilt-loader:0.26.0" }] }),
+                "0.26.0",
+            ),
+            (
+                serde_json::json!({
+                    "libraries": [{ "name": "com.mumfrey:liteloader:1.12.2-SNAPSHOT" }]
+                }),
+                "1.12.2-SNAPSHOT",
+            ),
+            (
+                serde_json::json!({
+                    "libraries": [{ "name": "optifine:OptiFine:1.12.2_HD_U_C5" }]
+                }),
+                "1.12.2_HD_U_C5",
+            ),
+            (
+                serde_json::json!({
+                    "libraries": [{ "name": "net.minecraftforge:forge:1.20.1-47.4.0:universal" }]
+                }),
+                "47.4.0",
+            ),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(
+                loader_version_of(versions_dir, "anonymous", &json).as_deref(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn loader_version_of_returns_none_without_reliable_evidence() {
+        let versions_dir = Path::new(".");
+        let vanilla = serde_json::json!({
+            "id": "1.20.1",
+            "mainClass": "net.minecraft.client.main.Main",
+            "libraries": [{ "name": "com.mojang:authlib:4.0.43" }]
+        });
+        assert_eq!(
+            loader_version_of(versions_dir, "1.20.1-forge-47.2.0", &vanilla),
+            None
+        );
+
+        let hint_only = serde_json::json!({
+            "id": "1.20.1-forge-47.2.0",
+            "mainClass": "net.minecraftforge.bootstrap.ForgeBootstrap",
+            "libraries": [
+                { "name": "net.minecraftforge:fmlloader:1.20.1-47.2.0" },
+                { "name": "net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7" },
+                { "name": "some.random:forge-tool:1.2.3" }
+            ]
+        });
+        assert_eq!(
+            loader_version_of(versions_dir, "1.20.1-forge-47.2.0", &hint_only),
+            None
+        );
+
+        let missing = serde_json::json!({
+            "id": "整合包",
+            "inheritsFrom": "missing-loader-0.20.1"
+        });
+        assert_eq!(loader_version_of(versions_dir, "整合包", &missing), None);
+
+        let mixed = serde_json::json!({
+            "libraries": [
+                { "name": "net.minecraftforge:forge:1.12.2-14.23.5.2860" },
+                { "name": "optifine:OptiFine:1.12.2_HD_U_C5" }
+            ]
+        });
+        assert_eq!(
+            loader_version_of(versions_dir, "mixed", &mixed).as_deref(),
+            Some("1.12.2_HD_U_C5")
+        );
+        assert_eq!(loader_of(versions_dir, "mixed", &mixed), "OptiFine");
+    }
+
+    #[test]
+    fn installed_versions_reports_loader_version_and_camel_case() {
+        let root = temp_case_dir("installed-metadata");
+        let versions_dir = root.join("versions");
+        let forge_id = "1.12.2-forge-14.23.5.2860";
+        let forge = serde_json::json!({
+            "id": forge_id,
+            "inheritsFrom": "1.12.2",
+            "libraries": [{ "name": "net.minecraftforge:forge:1.12.2-14.23.5.2860" }]
+        });
+        let rlcraft = serde_json::json!({ "id": "RLCraft", "inheritsFrom": forge_id });
+        let vanilla = serde_json::json!({ "id": "26.4" });
+        write_version_json(&versions_dir, forge_id, &forge);
+        write_version_json(&versions_dir, "RLCraft", &rlcraft);
+        write_version_json(&versions_dir, "26.4", &vanilla);
+
+        let installed = installed_versions(&root);
+        let rlcraft = installed
+            .iter()
+            .find(|entry| entry.id == "RLCraft")
+            .expect("应发现 RLCraft");
+        assert_eq!(rlcraft.game_version, "1.12.2");
+        assert_eq!(rlcraft.loader, "Forge");
+        assert_eq!(rlcraft.loader_version.as_deref(), Some("14.23.5.2860"));
+        let value = serde_json::to_value(rlcraft).expect("序列化实例");
+        assert_eq!(value["gameVersion"], "1.12.2");
+        assert_eq!(value["loaderVersion"], "14.23.5.2860");
+
+        let vanilla = installed
+            .iter()
+            .find(|entry| entry.id == "26.4")
+            .expect("应发现 26.4");
+        assert_eq!(vanilla.game_version, "26.4");
+        assert_eq!(vanilla.loader, "原版");
+        assert_eq!(vanilla.loader_version, None);
+        let value = serde_json::to_value(vanilla).expect("序列化实例");
+        assert!(value["loaderVersion"].is_null());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn temp_case_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("turf-dl-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("创建临时目录");
         dir
+    }
+
+    fn write_version_json(versions_dir: &Path, id: &str, json: &serde_json::Value) {
+        let dir = versions_dir.join(id);
+        std::fs::create_dir_all(&dir).expect("创建版本目录");
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec(json).expect("序列化版本 JSON"),
+        )
+        .expect("写入版本 JSON");
     }
 
     fn version_with_missing_asset_index(game_dir: &Path, version_id: &str) {

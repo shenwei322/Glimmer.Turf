@@ -49,6 +49,8 @@ export interface InstalledVersion {
   /// 实例对应的 Minecraft 版本，社区资源安装时按它筛选版本。
   gameVersion: string;
   loader: string;
+  /// 版本 JSON 继承链里识别出的加载器版本；无法可靠识别时为 null。
+  loaderVersion?: string | null;
   hasJar: boolean;
   modified: number;
   /// 整合包资源图标；原版或未声明时为 null。
